@@ -1,0 +1,77 @@
+# Production Compose for Dashamarg Studio (single-app SQLite WAL architecture).
+# Note: All rendering, scheduling, and publishing run inside the `web` service with
+# persistent storage at /app/storage. Do not scale `web` above 1 replica while using SQLite.
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: deployment/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATABASE_PATH: /app/storage/dashamarg.db
+      STORAGE_DIR: /app/storage
+      SWISS_EPH_PATH: /app/storage/ephemeris
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=16 chars) in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET (>=16 chars) in .env}
+      SOCIAL_CREDENTIALS_ENCRYPTION_KEY: ${SOCIAL_CREDENTIALS_ENCRYPTION_KEY:?Set SOCIAL_CREDENTIALS_ENCRYPTION_KEY (>=16 chars) in .env}
+      APP_URL: ${APP_URL:?Set APP_URL (public HTTPS URL) in .env}
+      DEFAULT_TIMEZONE: ${DEFAULT_TIMEZONE:-Asia/Kolkata}
+      DEFAULT_LOCATION_ID: ${DEFAULT_LOCATION_ID:-ludhiana-in}
+      TTS_MODE: ${TTS_MODE:-hybrid}
+      MITHI_TTS_URL: ${MITHI_TTS_URL:-}
+      MITHI_TTS_API_KEY: ${MITHI_TTS_API_KEY:-}
+      MITHI_TTS_TIMEOUT_MS: ${MITHI_TTS_TIMEOUT_MS:-25000}
+      MITHI_DEFAULT_VOICE_HI: ${MITHI_DEFAULT_VOICE_HI:-vaidehi}
+      MITHI_DEFAULT_VOICE_EN: ${MITHI_DEFAULT_VOICE_EN:-vaidehi}
+    volumes:
+      - dashamarg_storage:/app/storage
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ready || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "25m"
+        max-file: "5"
+
+  # Optional dedicated Oomni/mithi-v2-flash TTS microservice.
+  # Start with: docker compose -f docker-compose.production.yml --profile mithi up -d --build
+  # Then set MITHI_TTS_URL=http://mithi-tts:8001 in .env
+  mithi-tts:
+    profiles: ["mithi"]
+    build:
+      context: ./services/mithi-tts
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      MITHI_TTS_API_KEY: ${MITHI_TTS_API_KEY:-}
+      MITHI_DEFAULT_VOICE_HI: ${MITHI_DEFAULT_VOICE_HI:-vaidehi}
+      MITHI_DEFAULT_VOICE_EN: ${MITHI_DEFAULT_VOICE_EN:-vaidehi}
+      MITHI_DEVICE: ${MITHI_DEVICE:-auto}
+      MITHI_CPU_THREADS: ${MITHI_CPU_THREADS:-0}
+      MITHI_PRELOAD: "true"
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  dashamarg_storage:
