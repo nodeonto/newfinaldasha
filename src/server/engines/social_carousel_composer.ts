@@ -498,7 +498,7 @@ async function renderGoldFoilPlate(width: number, height: number, rx = 20): Prom
  * Renders the selected template's real deity artwork (or sculpted vector art for Surya/Shiva/Krishna/Ram).
  */
 async function renderDeityCutout(tpl: VideoTemplateConfig, boxW: number, boxH: number, isVastu = false): Promise<Buffer | null> {
-  const resolved = resolveBroadcastAnchorPath(null, null, tpl.deityKey, { templateId: tpl.id, isVastu });
+  const resolved = await resolveBroadcastAnchorPath(null, null, tpl.deityKey, { templateId: tpl.id, isVastu });
   if (resolved && fs.existsSync(resolved.filePath)) {
     return renderBroadcastPresenterCutoutBoxBuffer({
       boxW,

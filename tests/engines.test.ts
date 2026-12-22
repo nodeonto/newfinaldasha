@@ -14,6 +14,7 @@ import {
   generateDailyNumerologyAll,
 } from '../src/server/engines/numerology_engine';
 import { buildDeterministicSeed, deterministicRank } from '../src/server/engines/shuffler_engine';
+import { createSqliteAppDb } from '../src/server/db/app_db';
 import { initSchema } from '../src/server/db/database';
 import { INITIAL_PHRASE_BANK } from '../src/server/db/seed_phrases';
 import { hashNormalizedText, recordUniquenessHistory, selectUniquePhrase } from '../src/server/engines/uniqueness_engine';
@@ -93,7 +94,7 @@ test('Numerology keeps Mulank distinct from Bhagyank and computes 1-9 daily matr
   assert.equal(daily.numbers[0].harmonyScore + daily.numbers[0].frictionScore, 100);
 });
 
-test('Deterministic shuffler & uniqueness engine blocks cooldown phrases', () => {
+test('Deterministic shuffler & uniqueness engine blocks cooldown phrases', async () => {
   const seedA = buildDeterministicSeed({
     contentDate: '2026-12-18',
     locationId: 'ludhiana-in',
@@ -112,14 +113,15 @@ test('Deterministic shuffler & uniqueness engine blocks cooldown phrases', () =>
   assert.deepEqual(deterministicRank([1, 2, 3, 4], seedA), deterministicRank([1, 2, 3, 4], seedB));
 
   const tmpDbPath = path.join(os.tmpdir(), `dashamarg_test_${Date.now()}.db`);
-  const db = new Database(tmpDbPath);
-  initSchema(db);
+  const rawDb = new Database(tmpDbPath);
+  initSchema(rawDb);
+  const db = createSqliteAppDb(rawDb);
 
-  db.prepare(
+  rawDb.prepare(
     `INSERT INTO locations (id, name, state, country, latitude, longitude, elevation, timezone, is_default)
      VALUES ('ludhiana-in', 'Ludhiana', 'Punjab', 'India', 30.9, 75.85, 247, 'Asia/Kolkata', 1)`
   ).run();
-  const cInfo = db
+  const cInfo = rawDb
     .prepare(
       `INSERT INTO daily_content (date, location_id, content_type, zodiac_or_number, language, title, script, content_hash, ruleset_version, generation_manifest)
        VALUES ('2026-12-18', 'ludhiana-in', 'rashifal', 'mesh', 'hi', 'Test', 'Script', 'hash1', 'v1', '{}')`
@@ -128,7 +130,7 @@ test('Deterministic shuffler & uniqueness engine blocks cooldown phrases', () =>
   const contentId = Number(cInfo.lastInsertRowid);
 
   // Seed phrases manually on temp DB
-  const insert = db.prepare(
+  const insert = rawDb.prepare(
     `INSERT INTO phrases (phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, is_active)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
   );
@@ -137,7 +139,7 @@ test('Deterministic shuffler & uniqueness engine blocks cooldown phrases', () =>
   }
 
   // First selection should succeed
-  const chosen1 = selectUniquePhrase(db, {
+  const chosen1 = await selectUniquePhrase(db, {
     language: 'hi',
     category: 'career',
     sentiment: 'positive',
@@ -148,7 +150,7 @@ test('Deterministic shuffler & uniqueness engine blocks cooldown phrases', () =>
   assert.ok(chosen1.phrase !== null);
 
   // Record usage on 2026-12-18 via atomic transaction
-  recordUniquenessHistory(db, {
+  await recordUniquenessHistory(db, {
     contentId,
     phraseIds: [chosen1.phrase.id],
     scriptText: chosen1.phrase.text,
@@ -160,7 +162,7 @@ test('Deterministic shuffler & uniqueness engine blocks cooldown phrases', () =>
   });
 
   // Second selection on 2026-12-19 MUST NOT pick the cooldown-blocked phrase
-  const chosen2 = selectUniquePhrase(db, {
+  const chosen2 = await selectUniquePhrase(db, {
     language: 'hi',
     category: 'career',
     sentiment: 'positive',
@@ -170,7 +172,7 @@ test('Deterministic shuffler & uniqueness engine blocks cooldown phrases', () =>
   });
   assert.ok(chosen2.phrase === null || chosen2.phrase.id !== chosen1.phrase.id);
 
-  db.close();
+  rawDb.close();
   fs.unlinkSync(tmpDbPath);
 });
 
@@ -191,13 +193,15 @@ test('Programmatic PNG creative & FFmpeg MP4 rendering with ffprobe validation',
   fs.unlinkSync(creative.filePath);
 
   const tmpDbPath = path.join(os.tmpdir(), `dashamarg_vid_${Date.now()}.db`);
-  const db = new Database(tmpDbPath);
-  initSchema(db);
+  const rawDb = new Database(tmpDbPath);
+  initSchema(rawDb);
+  const db = createSqliteAppDb(rawDb);
   const jobId = `test_vid_${Date.now()}`;
-  db.prepare(
+  await db.run(
     `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-     VALUES (?, 'video_render', 'QUEUED', 0, 'square', 'Midnight Gold', '{}')`
-  ).run(jobId);
+     VALUES (?, 'video_render', 'QUEUED', 0, 'square', 'Midnight Gold', '{}')`,
+    jobId
+  );
 
   const result = await renderVideoJob(db, {
     jobId,
@@ -224,6 +228,6 @@ test('Programmatic PNG creative & FFmpeg MP4 rendering with ffprobe validation',
   assert.equal(result.validation.hasAudioStream, true);
 
   fs.unlinkSync(result.outputPath);
-  db.close();
+  rawDb.close();
   fs.unlinkSync(tmpDbPath);
 });

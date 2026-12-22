@@ -7,6 +7,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
+import { createSqliteAppDb, type AppDb } from '../src/server/db/app_db';
 import { initSchema } from '../src/server/db/database';
 import { INITIAL_PHRASE_BANK } from '../src/server/db/seed_phrases';
 import { createSqliteBackup, restoreSqliteBackup } from '../src/server/db/backup';
@@ -49,23 +50,23 @@ import { hashPassword } from '../src/server/core/security';
 
 const execFileAsync = promisify(execFile);
 
-function createTestDb(): { db: Database.Database; dbPath: string } {
+function createTestDb(): { rawDb: Database.Database; db: AppDb; dbPath: string } {
   const dbPath = path.join(os.tmpdir(), `dashamarg_hardening_${Date.now()}_${Math.random().toString(16).slice(2)}.db`);
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  initSchema(db);
+  const rawDb = new Database(dbPath);
+  rawDb.pragma('journal_mode = WAL');
+  rawDb.pragma('foreign_keys = ON');
+  initSchema(rawDb);
 
-  db.prepare(
+  rawDb.prepare(
     `INSERT OR IGNORE INTO locations (id, name, state, country, latitude, longitude, elevation, timezone, is_default)
      VALUES ('ludhiana-in', 'Ludhiana', 'Punjab', 'India', 30.900965, 75.857277, 247, 'Asia/Kolkata', 1)`
   ).run();
 
-  const insertPhrase = db.prepare(`
+  const insertPhrase = rawDb.prepare(`
     INSERT OR IGNORE INTO phrases (phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, is_active)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   `);
-  const tx = db.transaction(() => {
+  const tx = rawDb.transaction(() => {
     for (const p of INITIAL_PHRASE_BANK) {
       insertPhrase.run(
         p.phraseKey,
@@ -82,19 +83,19 @@ function createTestDb(): { db: Database.Database; dbPath: string } {
   });
   tx();
 
-  return { db, dbPath };
+  return { rawDb, db: createSqliteAppDb(rawDb), dbPath };
 }
 
-test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, and protects approved content', () => {
-  const { db, dbPath } = createTestDb();
+test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, and protects approved content', async () => {
+  const { rawDb, db, dbPath } = createTestDb();
   try {
     // 1. Add a tightly scoped single-item custom category to verify atomic claim + exhausted inventory warning
-    db.prepare(
+    await db.run(
       `INSERT INTO phrases (phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, is_active)
        VALUES ('atomic_test_1', 'hi', 'rare_muhurat', 'positive', NULL, NULL, 'यह एक अद्वितीय परीक्षण वाक्य है।', '[]', 14, 1)`
-    ).run();
+    );
 
-    const firstClaim = claimUniquePhraseAtomic(db, {
+    const firstClaim = await claimUniquePhraseAtomic(db, {
       language: 'hi',
       category: 'rare_muhurat',
       sentiment: 'positive',
@@ -105,7 +106,7 @@ test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, 
     assert.equal(firstClaim.phrase.phrase_key, 'atomic_test_1');
 
     // Second worker immediately tries to claim on same/next date -> blocked inside cooldown & reports exhausted_inventory
-    const secondClaim = claimUniquePhraseAtomic(db, {
+    const secondClaim = await claimUniquePhraseAtomic(db, {
       language: 'hi',
       category: 'rare_muhurat',
       sentiment: 'positive',
@@ -117,7 +118,7 @@ test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, 
     assert.ok(secondClaim.similarityWarning?.includes('Insufficient phrase inventory'));
 
     // After cooldown expires (+15 days), phrase becomes eligible again
-    const thirdClaim = selectUniquePhrase(db, {
+    const thirdClaim = await selectUniquePhrase(db, {
       language: 'hi',
       category: 'rare_muhurat',
       sentiment: 'positive',
@@ -128,19 +129,17 @@ test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, 
     assert.ok(thirdClaim.phrase !== null);
 
     // 2. Full suite generation + approved content overwrite protection + manifest completeness
-    const suite = generateFullDailySuite(db, {
+    const suite = await generateFullDailySuite(db, {
       date: '2026-12-18',
       locationId: 'ludhiana-in',
       languages: ['hi'],
     });
     assert.ok(suite.generatedCount > 0);
 
-    const meshRow = db
-      .prepare(
-        `SELECT id, script, generation_manifest FROM daily_content
-         WHERE date = '2026-12-18' AND content_type = 'rashifal' AND zodiac_or_number = 'mesh' AND language = 'hi'`
-      )
-      .get() as { id: number; script: string; generation_manifest: string };
+    const meshRow = await db.get<{ id: number; script: string; generation_manifest: string }>(
+      `SELECT id, script, generation_manifest FROM daily_content
+       WHERE date = '2026-12-18' AND content_type = 'rashifal' AND zodiac_or_number = 'mesh' AND language = 'hi'`
+    );
     assert.ok(meshRow);
 
     const manifest = JSON.parse(meshRow.generation_manifest) as Record<string, unknown>;
@@ -152,12 +151,9 @@ test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, 
 
     // Approve & edit script, verify regeneration without forceOverwrite does NOT overwrite approved content
     const customApprovedScript = 'अनुमोदित कस्टम मेष राशिफल स्क्रिप्ट जिसे सुरक्षित रहना चाहिए।';
-    db.prepare(`UPDATE daily_content SET approval_status = 'approved', script = ? WHERE id = ?`).run(
-      customApprovedScript,
-      meshRow.id
-    );
+    await db.run(`UPDATE daily_content SET approval_status = 'approved', script = ? WHERE id = ?`, customApprovedScript, meshRow.id);
 
-    const rerun = generateFullDailySuite(db, {
+    const rerun = await generateFullDailySuite(db, {
       date: '2026-12-18',
       locationId: 'ludhiana-in',
       languages: ['hi'],
@@ -165,14 +161,15 @@ test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, 
     });
     assert.ok(rerun.skippedProtectedCount >= 1);
 
-    const afterRerun = db.prepare(`SELECT script, approval_status FROM daily_content WHERE id = ?`).get(meshRow.id) as {
-      script: string;
-      approval_status: string;
-    };
+    const afterRerun = await db.get<{ script: string; approval_status: string }>(
+      `SELECT script, approval_status FROM daily_content WHERE id = ?`,
+      meshRow.id
+    );
+    assert.ok(afterRerun);
     assert.equal(afterRerun.script, customApprovedScript);
     assert.equal(afterRerun.approval_status, 'approved');
 
-    assert.throws(
+    await assert.rejects(
       () =>
         regenerateSingleRashifal(db, {
           date: '2026-12-18',
@@ -185,7 +182,7 @@ test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, 
     );
 
     // Duplicate prediction fingerprint check
-    recordUniquenessHistory(db, {
+    await recordUniquenessHistory(db, {
       contentId: meshRow.id,
       phraseIds: [],
       scriptText: 'Unique Fingerprint Script ABC',
@@ -194,9 +191,9 @@ test('Phase 3: Atomic phrase claim blocks concurrent reuse, enforces cooldowns, 
       remedyText: 'R',
       templateId: 'TPL_TEST',
     });
-    assert.equal(checkPredictionDuplicateFingerprint(db, '  Unique   Fingerprint Script ABC! ', 99999), true);
+    assert.equal(await checkPredictionDuplicateFingerprint(db, '  Unique   Fingerprint Script ABC! ', 99999), true);
   } finally {
-    db.close();
+    rawDb.close();
     fs.rmSync(dbPath, { force: true });
     fs.rmSync(`${dbPath}-wal`, { force: true });
     fs.rmSync(`${dbPath}-shm`, { force: true });
@@ -273,7 +270,7 @@ test('Phase 4: Spoken voiceover honesty, BGM separation, WAV validation, loudnes
 });
 
 test('Phase 5: Multi-format video rendering (1080x1920, 1920x1080, 1080x1080), Hindi text, subtitles, blackdetect & failure guards', async () => {
-  const { db, dbPath } = createTestDb();
+  const { rawDb, db, dbPath } = createTestDb();
   const createdFiles: string[] = [];
 
   // Synthetic WAV voiceover input for dual-track (voice + BGM) mux test
@@ -301,10 +298,12 @@ test('Phase 5: Multi-format video rendering (1080x1920, 1920x1080, 1080x1080), H
 
     for (const f of formats) {
       const jobId = `vid_test_${f.format}_${Date.now()}`;
-      db.prepare(
+      await db.run(
         `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-         VALUES (?, 'video_render', 'QUEUED', 0, ?, 'Royal Saffron', '{}')`
-      ).run(jobId, f.format);
+         VALUES (?, 'video_render', 'QUEUED', 0, ?, 'Royal Saffron', '{}')`,
+        jobId,
+        f.format
+      );
 
       const res = await renderVideoJob(db, {
         jobId,
@@ -381,7 +380,7 @@ test('Phase 5: Multi-format video rendering (1080x1920, 1920x1080, 1080x1080), H
     for (const f of createdFiles) {
       if (fs.existsSync(f)) fs.unlinkSync(f);
     }
-    db.close();
+    rawDb.close();
     fs.rmSync(dbPath, { force: true });
     fs.rmSync(`${dbPath}-wal`, { force: true });
     fs.rmSync(`${dbPath}-shm`, { force: true });
@@ -389,7 +388,7 @@ test('Phase 5: Multi-format video rendering (1080x1920, 1920x1080, 1080x1080), H
 });
 
 test('Phase 6: SQLite WAL online backup/restore, transaction rollback, and PostgreSQL non-destructive migration bundle', async () => {
-  const { db, dbPath } = createTestDb();
+  const { rawDb: db, dbPath } = createTestDb();
   const backupDir = path.join(os.tmpdir(), `dashamarg_bak_${Date.now()}`);
   const sqlOut = path.join(backupDir, 'migration.sql');
   const restoredDbPath = path.join(backupDir, 'restored.db');
@@ -444,7 +443,7 @@ test('Phase 6: SQLite WAL online backup/restore, transaction rollback, and Postg
 });
 
 test('Phase 7A: Built-in Neural Hindi TTS synthesis & multi-slide animated zoompan + xfade + burned ASS video', async () => {
-  const { db, dbPath } = createTestDb();
+  const { rawDb, db, dbPath } = createTestDb();
   const createdFiles: string[] = [];
 
   try {
@@ -461,10 +460,11 @@ test('Phase 7A: Built-in Neural Hindi TTS synthesis & multi-slide animated zoomp
     assert.ok(ttsOut.validation.valid);
 
     const jobId = `vid_animated_multi_${Date.now()}`;
-    db.prepare(
+    await db.run(
       `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-       VALUES (?, 'daily_auto_video', 'QUEUED', 0, 'vertical', 'Cosmic Indigo', '{}')`
-    ).run(jobId);
+       VALUES (?, 'daily_auto_video', 'QUEUED', 0, 'vertical', 'Cosmic Indigo', '{}')`,
+      jobId
+    );
 
     const multiRes = await renderVideoJob(db, {
       jobId,
@@ -519,15 +519,15 @@ test('Phase 7A: Built-in Neural Hindi TTS synthesis & multi-slide animated zoomp
     for (const f of createdFiles) {
       if (fs.existsSync(f)) fs.unlinkSync(f);
     }
-    db.close();
+    rawDb.close();
     fs.rmSync(dbPath, { force: true });
     fs.rmSync(`${dbPath}-wal`, { force: true });
     fs.rmSync(`${dbPath}-shm`, { force: true });
   }
 });
 
-test('Phase 7B: Encrypted social vault, OAuth 1.0a header, copy trimming & ToS cooldown/cap safeguards', () => {
-  const { db, dbPath } = createTestDb();
+test('Phase 7B: Encrypted social vault, OAuth 1.0a header, copy trimming & ToS cooldown/cap safeguards', async () => {
+  const { rawDb, db, dbPath } = createTestDb();
   const fakeMp4 = path.join(os.tmpdir(), `dashamarg_social_dummy_${Date.now()}.mp4`);
   fs.writeFileSync(fakeMp4, Buffer.from('00000018ftypmp42', 'utf-8'));
 
@@ -567,7 +567,7 @@ test('Phase 7B: Encrypted social vault, OAuth 1.0a header, copy trimming & ToS c
     assert.equal(longCopy.hashtagsUsed.length, 3);
 
     // 4. Compliance gate: cooldown, daily cap, duplicate block, and Instagram HTTPS APP_URL check
-    saveSocialAccountConfig(db, {
+    await saveSocialAccountConfig(db, {
       platform: 'youtube',
       accountLabel: 'Dashamarg YT',
       isEnabled: true,
@@ -578,7 +578,7 @@ test('Phase 7B: Encrypted social vault, OAuth 1.0a header, copy trimming & ToS c
       tosComplianceAck: true,
     });
 
-    const okCheck = validatePublishCompliance(db, {
+    const okCheck = await validatePublishCompliance(db, {
       platform: 'youtube',
       jobId: 'job_1',
       mediaPath: fakeMp4,
@@ -587,12 +587,15 @@ test('Phase 7B: Encrypted social vault, OAuth 1.0a header, copy trimming & ToS c
     assert.equal(okCheck.allowed, true);
 
     // Insert 1 recent published video -> triggers 30m cooldown block
-    db.prepare(
+    await db.run(
       `INSERT INTO social_publish_queue (job_id, platform, content_type, zodiac_or_number, title, caption, hashtags, media_path, format, scheduled_for_utc, status, published_at)
-       VALUES ('job_1', 'youtube', 'rashifal', 'mesh', 'T1', 'C1', '#Dashamarg', ?, 'vertical', ?, 'PUBLISHED', ?)`
-    ).run(fakeMp4, new Date().toISOString(), new Date().toISOString());
+       VALUES ('job_1', 'youtube', 'rashifal', 'mesh', 'T1', 'C1', '#Dashamarg', ?, 'vertical', ?, 'PUBLISHED', ?)`,
+      fakeMp4,
+      new Date().toISOString(),
+      new Date().toISOString()
+    );
 
-    const dupBlock = validatePublishCompliance(db, {
+    const dupBlock = await validatePublishCompliance(db, {
       platform: 'youtube',
       jobId: 'job_1',
       mediaPath: fakeMp4,
@@ -601,7 +604,7 @@ test('Phase 7B: Encrypted social vault, OAuth 1.0a header, copy trimming & ToS c
     assert.equal(dupBlock.allowed, false);
     assert.ok(dupBlock.reason?.includes('already published'));
 
-    const cooldownBlock = validatePublishCompliance(db, {
+    const cooldownBlock = await validatePublishCompliance(db, {
       platform: 'youtube',
       jobId: 'job_2',
       mediaPath: fakeMp4,
@@ -611,7 +614,7 @@ test('Phase 7B: Encrypted social vault, OAuth 1.0a header, copy trimming & ToS c
     assert.ok(cooldownBlock.reason?.includes('cooldown'));
   } finally {
     if (fs.existsSync(fakeMp4)) fs.unlinkSync(fakeMp4);
-    db.close();
+    rawDb.close();
     fs.rmSync(dbPath, { force: true });
     fs.rmSync(`${dbPath}-wal`, { force: true });
     fs.rmSync(`${dbPath}-shm`, { force: true });
@@ -619,7 +622,7 @@ test('Phase 7B: Encrypted social vault, OAuth 1.0a header, copy trimming & ToS c
 });
 
 test('Phase 8: Dynamic golden frame, stardust particle sheet, brand logo watermark & all-in-one system test lab', async () => {
-  const { db, dbPath } = createTestDb();
+  const { rawDb, db, dbPath } = createTestDb();
   const createdFiles: string[] = [];
   const tmpLogoPath = path.join(os.tmpdir(), `dashamarg_logo_test_${Date.now()}.png`);
 
@@ -646,17 +649,18 @@ test('Phase 8: Dynamic golden frame, stardust particle sheet, brand logo waterma
     assert.equal(savedLogo.width, 160);
     assert.equal(savedLogo.height, 160);
 
-    const resolved = resolveBrandLogoPath(db, savedLogo.id);
+    const resolved = await resolveBrandLogoPath(db, savedLogo.id);
     assert.ok(resolved !== null);
     assert.equal(resolved.isCustomUpload, true);
     assert.equal(resolved.filePath, savedLogo.filePath);
 
     // 2. Render video with decoupled 2-layer 30fps pipeline, Nakshatra Chakra frame, Rashi crest, speech speed, particles & custom watermark
     const jobId = `vid_golden_wm_${Date.now()}`;
-    db.prepare(
+    await db.run(
       `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-       VALUES (?, 'video_render', 'QUEUED', 0, 'vertical', 'Royal Saffron', '{}')`
-    ).run(jobId);
+       VALUES (?, 'video_render', 'QUEUED', 0, 'vertical', 'Royal Saffron', '{}')`,
+      jobId
+    );
 
     const renderRes = await renderVideoJob(db, {
       jobId,
@@ -723,25 +727,21 @@ test('Phase 8: Dynamic golden frame, stardust particle sheet, brand logo waterma
 
     const bgmResult = diag.results.find((r) => r.key === 'bgm_audio');
     assert.ok(bgmResult?.mediaAssetId);
-    const bgmAsset = db.prepare(`SELECT file_path FROM media_assets WHERE id = ?`).get(bgmResult.mediaAssetId) as
-      | { file_path: string }
-      | undefined;
+    const bgmAsset = await db.get<{ file_path: string }>(`SELECT file_path FROM media_assets WHERE id = ?`, bgmResult.mediaAssetId);
     if (bgmAsset?.file_path) createdFiles.push(bgmAsset.file_path);
 
     const vidResult = diag.results.find((r) => r.key === 'video_pipeline');
     assert.ok(vidResult?.videoJobId);
     assert.equal(vidResult?.details.frameStyle, 'sacred_yantra');
     assert.equal(vidResult?.details.voiceSpeed, 1.1);
-    const vidJob = db.prepare(`SELECT output_path FROM render_jobs WHERE job_id = ?`).get(vidResult.videoJobId) as
-      | { output_path: string }
-      | undefined;
+    const vidJob = await db.get<{ output_path: string }>(`SELECT output_path FROM render_jobs WHERE job_id = ?`, vidResult.videoJobId);
     if (vidJob?.output_path) createdFiles.push(vidJob.output_path);
   } finally {
     if (fs.existsSync(tmpLogoPath)) fs.unlinkSync(tmpLogoPath);
     for (const f of createdFiles) {
       if (fs.existsSync(f)) fs.unlinkSync(f);
     }
-    db.close();
+    rawDb.close();
     fs.rmSync(dbPath, { force: true });
     fs.rmSync(`${dbPath}-wal`, { force: true });
     fs.rmSync(`${dbPath}-shm`, { force: true });

@@ -7,6 +7,8 @@ import { INITIAL_KNOWLEDGE_LIBRARY } from './seed_knowledge';
 import { DEFAULT_SCORING_WEIGHTS } from '../rules/astrology_rules';
 import { isBrandExpansionTemplateId } from '../../shared/brandDesignExpansion';
 import { TEMPLATE_LIST } from '../../shared/videoDesignSystem';
+import { createPostgresAppDb, createSqliteAppDb, type AppDb, type DbEngineKind } from './app_db';
+import { getPgPool, isPostgresConfigured } from '../../db/index.ts';
 import {
   ensureDoshUpayBrandAndBaseDesigns,
   ensureNumerologyBrandAndBaseDesigns,
@@ -18,6 +20,8 @@ import {
 } from './brandExpansionSeed';
 
 let dbInstance: Database.Database | null = null;
+let activeAppDb: AppDb | null = null;
+let activeAppDbKind: DbEngineKind = 'sqlite';
 
 export function getDb(): Database.Database {
   if (dbInstance) return dbInstance;
@@ -32,6 +36,41 @@ export function getDb(): Database.Database {
   seedInitialData(db);
   dbInstance = db;
   return db;
+}
+
+export function getActiveAppDbKind(): DbEngineKind {
+  return activeAppDbKind;
+}
+
+export function getAppDb(): AppDb {
+  if (activeAppDb) return activeAppDb;
+  if (activeAppDbKind === 'postgres' && isPostgresConfigured()) {
+    activeAppDb = createPostgresAppDb(getPgPool());
+    return activeAppDb;
+  }
+  activeAppDbKind = 'sqlite';
+  activeAppDb = createSqliteAppDb(getDb());
+  return activeAppDb;
+}
+
+export function setActiveAppDbEngine(kind: DbEngineKind): AppDb {
+  if (kind === 'postgres' && isPostgresConfigured()) {
+    activeAppDbKind = 'postgres';
+    activeAppDb = createPostgresAppDb(getPgPool());
+    return activeAppDb;
+  }
+  activeAppDbKind = 'sqlite';
+  activeAppDb = createSqliteAppDb(getDb());
+  return activeAppDb;
+}
+
+export async function initPostgresSchema(pgDb: AppDb): Promise<void> {
+  const schemaPath = path.resolve(process.cwd(), 'deployment/postgres/schema.sql');
+  if (!fs.existsSync(schemaPath)) {
+    throw new Error(`PostgreSQL schema file not found: ${schemaPath}`);
+  }
+  const sql = fs.readFileSync(schemaPath, 'utf-8');
+  await pgDb.exec(sql);
 }
 
 export function initSchema(db: Database.Database): void {
@@ -1149,16 +1188,7 @@ export function seedInitialData(db: Database.Database): void {
     seedHooksTx();
   }
 
-  // 7. Ensure all 6 distinct brands (Rashifal, Panchang, Numerology, Dosh & Upay,
-  //    Vastu & Daily Life Rules, Palmistry & Hand Secrets) exist, then idempotently
-  //    seed expansion design packs, bilingual hooks, and structured domain catalogs.
-  ensureRashifalBrandAndBaseDesigns(db);
-  ensurePanchangBrandAndBaseDesigns(db);
-  ensureNumerologyBrandAndBaseDesigns(db);
-  ensureDoshUpayBrandAndBaseDesigns(db);
-  ensureVastuBrandAndBaseDesigns(db);
-  ensurePalmistryBrandAndBaseDesigns(db);
-  seedBrandExpansionPacks(db);
+  // 7. Brand groups + expansion packs are seeded via async ensureAllBrandsAndExpansionSeeded(appDb).
 
   // 8. One-time alignment: update stale saved video.fps=30 default to 24 fps to match engine default.
   const fpsMigrated = db
@@ -1185,4 +1215,14 @@ export function seedInitialData(db: Database.Database): void {
       JSON.stringify({ migratedAt: new Date().toISOString(), fps: 24 })
     );
   }
+}
+
+export async function ensureAllBrandsAndExpansionSeeded(appDb: AppDb): Promise<void> {
+  await ensureRashifalBrandAndBaseDesigns(appDb);
+  await ensurePanchangBrandAndBaseDesigns(appDb);
+  await ensureNumerologyBrandAndBaseDesigns(appDb);
+  await ensureDoshUpayBrandAndBaseDesigns(appDb);
+  await ensureVastuBrandAndBaseDesigns(appDb);
+  await ensurePalmistryBrandAndBaseDesigns(appDb);
+  await seedBrandExpansionPacks(appDb);
 }

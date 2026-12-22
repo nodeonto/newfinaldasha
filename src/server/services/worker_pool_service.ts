@@ -1,6 +1,6 @@
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { getMediaRetentionConfig, getMediaStorageUsageSummary } from './media_retention_service';
-import { getDatabaseBackendPreference } from './database_backend_service';
+import { DATABASE_BACKEND_SETTING_KEY } from './database_backend_service';
 
 export type WorkerLaneName = 'render' | 'youtube' | 'facebook' | 'instagram' | 'twitter';
 
@@ -161,83 +161,95 @@ export const workerPool = new MultiLaneWorkerPool();
 /**
  * Releases expired queue leases left behind if a worker crashed or restarted mid-job.
  */
-export function recoverStaleQueueLeases(db: Database.Database): number {
+export async function recoverStaleQueueLeases(db: AppDb): Promise<number> {
   const nowIso = new Date().toISOString();
-  const info = db
-    .prepare(
-      `UPDATE social_publish_queue
-       SET locked_by = NULL,
-           locked_until = NULL,
-           status = CASE WHEN status = 'UPLOADING' THEN 'FAILED' ELSE status END,
-           error_class = CASE WHEN status = 'UPLOADING' THEN 'DUPLICATE_RISK' ELSE error_class END,
-           error_message = CASE
-             WHEN status = 'UPLOADING'
-             THEN 'Lease expired mid-upload — marked FAILED to prevent duplicate posting. Verify on the platform before retrying.'
-             ELSE error_message
-           END
-       WHERE locked_until IS NOT NULL AND locked_until < ?`
-    )
-    .run(nowIso);
+  const info = await db.run(
+    `UPDATE social_publish_queue
+     SET locked_by = NULL,
+         locked_until = NULL,
+         status = CASE WHEN status = 'UPLOADING' THEN 'FAILED' ELSE status END,
+         error_class = CASE WHEN status = 'UPLOADING' THEN 'DUPLICATE_RISK' ELSE error_class END,
+         error_message = CASE
+           WHEN status = 'UPLOADING'
+           THEN 'Lease expired mid-upload — marked FAILED to prevent duplicate posting. Verify on the platform before retrying.'
+           ELSE error_message
+         END
+     WHERE locked_until IS NOT NULL AND locked_until < ?`,
+    nowIso
+  );
   return info.changes;
 }
 
-export function listDeadLetterJobs(db: Database.Database, limit = 100): DeadLetterJobRow[] {
+export async function listDeadLetterJobs(db: AppDb, limit = 100): Promise<DeadLetterJobRow[]> {
   const safeLimit = Math.min(250, Math.max(10, Math.round(limit)));
-  return db
-    .prepare(
-      `SELECT q.id, q.job_id, q.account_id, p.account_label, q.platform, q.media_type,
-              q.title, q.attempts, COALESCE(q.error_class, 'NONE') AS error_class,
-              q.error_message, q.scheduled_date_ist, q.created_at
-       FROM social_publish_queue q
-       LEFT JOIN social_account_profiles p ON p.id = q.account_id
-       WHERE q.status = 'FAILED'
-       ORDER BY q.id DESC
-       LIMIT ?`
-    )
-    .all(safeLimit) as DeadLetterJobRow[];
+  return db.all<DeadLetterJobRow>(
+    `SELECT q.id, q.job_id, q.account_id, p.account_label, q.platform, q.media_type,
+            q.title, q.attempts, COALESCE(q.error_class, 'NONE') AS error_class,
+            q.error_message, q.scheduled_date_ist, q.created_at
+     FROM social_publish_queue q
+     LEFT JOIN social_account_profiles p ON p.id = q.account_id
+     WHERE q.status = 'FAILED'
+     ORDER BY q.id DESC
+     LIMIT ?`,
+    safeLimit
+  );
 }
 
-export function requeueDeadLetterJob(db: Database.Database, queueId: number): boolean {
-  const info = db
-    .prepare(
-      `UPDATE social_publish_queue
-       SET status = 'SCHEDULED', attempts = 0, next_retry_at = NULL,
-           locked_by = NULL, locked_until = NULL, error_message = NULL, error_class = 'NONE'
-       WHERE id = ? AND status = 'FAILED'`
-    )
-    .run(queueId);
+export async function requeueDeadLetterJob(db: AppDb, queueId: number): Promise<boolean> {
+  const info = await db.run(
+    `UPDATE social_publish_queue
+     SET status = 'SCHEDULED', attempts = 0, next_retry_at = NULL,
+         locked_by = NULL, locked_until = NULL, error_message = NULL, error_class = 'NONE'
+     WHERE id = ? AND status = 'FAILED'`,
+    queueId
+  );
   return info.changes > 0;
 }
 
-export function getInfrastructureStatus(db: Database.Database): InfrastructureSnapshot {
+export async function getInfrastructureStatus(db: AppDb): Promise<InfrastructureSnapshot> {
   const postgresConfigured = Boolean(
     (process.env.SQL_HOST && process.env.SQL_DB_NAME) ||
       (process.env.POSTGRES_HOST && process.env.POSTGRES_DB) ||
       (process.env.DATABASE_URL && process.env.DATABASE_URL.startsWith('postgres'))
   );
-  const preference = getDatabaseBackendPreference(db);
-  const usingPgQueue = preference.mode === 'postgres' && postgresConfigured;
+  let selectedMode: 'sqlite' | 'postgres' = 'sqlite';
+  try {
+    const prefRow = await db.get<{ value?: string }>(
+      'SELECT value FROM app_settings WHERE key = ?',
+      DATABASE_BACKEND_SETTING_KEY
+    );
+    if (prefRow?.value) {
+      const parsed = JSON.parse(prefRow.value) as { mode?: string };
+      if (parsed.mode === 'postgres') selectedMode = 'postgres';
+    }
+  } catch {
+    selectedMode = 'sqlite';
+  }
+  const usingPg = db.kind === 'postgres' || (selectedMode === 'postgres' && postgresConfigured);
   const nowIso = new Date().toISOString();
 
   const dlqCount = (
-    db.prepare(`SELECT COUNT(*) AS c FROM social_publish_queue WHERE status = 'FAILED'`).get() as { c: number }
-  ).c;
+    (await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM social_publish_queue WHERE status = 'FAILED'`))?.c ?? 0
+  );
   const leasedCount = (
-    db
-      .prepare(`SELECT COUNT(*) AS c FROM social_publish_queue WHERE locked_until IS NOT NULL AND locked_until >= ?`)
-      .get(nowIso) as { c: number }
-  ).c;
+    (
+      await db.get<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM social_publish_queue WHERE locked_until IS NOT NULL AND locked_until >= ?`,
+        nowIso
+      )
+    )?.c ?? 0
+  );
   const scheduledCount = (
-    db.prepare(`SELECT COUNT(*) AS c FROM social_publish_queue WHERE status = 'SCHEDULED'`).get() as { c: number }
-  ).c;
+    (await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM social_publish_queue WHERE status = 'SCHEDULED'`))?.c ?? 0
+  );
 
-  const retention = getMediaRetentionConfig(db);
-  const usage = getMediaStorageUsageSummary(db, retention.retentionDays);
+  const retention = await getMediaRetentionConfig(db);
+  const usage = await getMediaStorageUsageSummary(db, retention.retentionDays);
 
   return {
     workerRole: (process.env.WORKER_ROLE || 'all').toLowerCase(),
-    queueEngine: usingPgQueue ? 'postgres_skip_locked' : 'in_process_lanes',
-    databaseBackend: usingPgQueue ? 'postgres_configured' : 'sqlite_wal',
+    queueEngine: usingPg ? 'postgres_skip_locked' : 'in_process_lanes',
+    databaseBackend: usingPg ? 'postgres_configured' : 'sqlite_wal',
     redisConfigured: false,
     postgresConfigured,
     storage: {

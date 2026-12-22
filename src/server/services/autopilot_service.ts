@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import { Readable } from 'stream';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
+import { isUniqueConstraintError } from '../db/app_db';
 import { config } from '../config';
 import {
   decryptCredentialPayload,
@@ -181,8 +182,8 @@ export const DEFAULT_AUTOPILOT_CONFIG: AutopilotConfig = {
   templateRotation: { ...DEFAULT_TEMPLATE_ROTATION },
 };
 
-export function logAutomationEvent(
-  db: Database.Database,
+export async function logAutomationEvent(
+  db: AppDb,
   params: {
     level: 'info' | 'warn' | 'error';
     category: string;
@@ -191,11 +192,10 @@ export function logAutomationEvent(
     platform?: string | null;
     details?: Record<string, unknown>;
   }
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.run(
     `INSERT INTO automation_logs (level, category, account_id, platform, message, details_json)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, ?, ?, ?, ?)`,
     params.level,
     params.category,
     params.accountId ?? null,
@@ -205,8 +205,8 @@ export function logAutomationEvent(
   );
 }
 
-export function getAutopilotConfig(db: Database.Database): AutopilotConfig {
-  const row = db.prepare(`SELECT value FROM app_settings WHERE key = 'autopilot'`).get() as { value: string } | undefined;
+export async function getAutopilotConfig(db: AppDb): Promise<AutopilotConfig> {
+  const row = await db.get<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'autopilot'`);
   if (!row) {
     return {
       ...DEFAULT_AUTOPILOT_CONFIG,
@@ -228,8 +228,8 @@ export function getAutopilotConfig(db: Database.Database): AutopilotConfig {
   }
 }
 
-export function saveAutopilotConfig(db: Database.Database, patch: Partial<AutopilotConfig>): AutopilotConfig {
-  const current = getAutopilotConfig(db);
+export async function saveAutopilotConfig(db: AppDb, patch: Partial<AutopilotConfig>): Promise<AutopilotConfig> {
+  const current = await getAutopilotConfig(db);
   const next: AutopilotConfig = {
     ...current,
     ...patch,
@@ -243,19 +243,20 @@ export function saveAutopilotConfig(db: Database.Database, patch: Partial<Autopi
       ? normalizeTemplateRotationConfig({ ...current.templateRotation, ...patch.templateRotation })
       : normalizeTemplateRotationConfig(current.templateRotation),
   };
-  db.prepare(
+  await db.run(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ('autopilot', ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).run(JSON.stringify(next));
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+    JSON.stringify(next)
+  );
 
   if (patch.emergencyStop === true && !current.emergencyStop) {
-    logAutomationEvent(db, {
+    await logAutomationEvent(db, {
       level: 'warn',
       category: 'emergency_stop',
       message: 'EMERGENCY STOP activated — all automated social publishing halted immediately.',
     });
   } else if (patch.emergencyStop === false && current.emergencyStop) {
-    logAutomationEvent(db, {
+    await logAutomationEvent(db, {
       level: 'info',
       category: 'emergency_stop',
       message: 'Emergency stop cleared. Publishing remains gated by enabled, approval, and dry-run settings.',
@@ -377,42 +378,37 @@ interface ProfileCountsMap {
   lastPub: Map<number, { published_at: string | null; remote_url: string | null }>;
 }
 
-function loadBatchedProfileCounts(db: Database.Database): ProfileCountsMap {
+async function loadBatchedProfileCounts(db: AppDb): Promise<ProfileCountsMap> {
   const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   const posts24h = new Map<number, number>();
   const queued = new Map<number, number>();
   const lastPub = new Map<number, { published_at: string | null; remote_url: string | null }>();
 
-  const pubRows = db
-    .prepare(
-      `SELECT account_id, COUNT(*) AS c FROM social_publish_queue
-       WHERE account_id IS NOT NULL AND status = 'PUBLISHED' AND dry_run = 0 AND published_at >= ?
-       GROUP BY account_id`
-    )
-    .all(since24h) as Array<{ account_id: number; c: number }>;
-  for (const r of pubRows) posts24h.set(r.account_id, r.c);
+  const pubRows = await db.all<{ account_id: number; c: number }>(
+    `SELECT account_id, COUNT(*) AS c FROM social_publish_queue
+     WHERE account_id IS NOT NULL AND status = 'PUBLISHED' AND dry_run = 0 AND published_at >= ?
+     GROUP BY account_id`,
+    since24h
+  );
+  for (const r of pubRows) posts24h.set(r.account_id, Number(r.c || 0));
 
-  const qRows = db
-    .prepare(
-      `SELECT account_id, COUNT(*) AS c FROM social_publish_queue
-       WHERE account_id IS NOT NULL AND status = 'SCHEDULED'
-       GROUP BY account_id`
-    )
-    .all() as Array<{ account_id: number; c: number }>;
-  for (const r of qRows) queued.set(r.account_id, r.c);
+  const qRows = await db.all<{ account_id: number; c: number }>(
+    `SELECT account_id, COUNT(*) AS c FROM social_publish_queue
+     WHERE account_id IS NOT NULL AND status = 'SCHEDULED'
+     GROUP BY account_id`
+  );
+  for (const r of qRows) queued.set(r.account_id, Number(r.c || 0));
 
-  const latestRows = db
-    .prepare(
-      `SELECT q.account_id, q.published_at, q.remote_url
-       FROM social_publish_queue q
-       INNER JOIN (
-         SELECT account_id, MAX(published_at) AS max_pub
-         FROM social_publish_queue
-         WHERE account_id IS NOT NULL AND status = 'PUBLISHED' AND dry_run = 0
-         GROUP BY account_id
-       ) m ON m.account_id = q.account_id AND m.max_pub = q.published_at`
-    )
-    .all() as Array<{ account_id: number; published_at: string | null; remote_url: string | null }>;
+  const latestRows = await db.all<{ account_id: number; published_at: string | null; remote_url: string | null }>(
+    `SELECT q.account_id, q.published_at, q.remote_url
+     FROM social_publish_queue q
+     INNER JOIN (
+       SELECT account_id, MAX(published_at) AS max_pub
+       FROM social_publish_queue
+       WHERE account_id IS NOT NULL AND status = 'PUBLISHED' AND dry_run = 0
+       GROUP BY account_id
+     ) m ON m.account_id = q.account_id AND m.max_pub = q.published_at`
+  );
   for (const r of latestRows) lastPub.set(r.account_id, { published_at: r.published_at, remote_url: r.remote_url });
 
   return { posts24h, queued, lastPub };
@@ -428,11 +424,11 @@ function safeParseStringArray(raw: string | null | undefined, fallback: string[]
   }
 }
 
-function rowToProfileView(
-  db: Database.Database,
+async function rowToProfileView(
+  db: AppDb,
   row: RawSocialProfileRow,
   counts?: ProfileCountsMap
-): SocialAccountProfileView {
+): Promise<SocialAccountProfileView> {
   let postsLast24h = 0;
   let queuedCount = 0;
   let lastPublishedAt: string | null = null;
@@ -446,29 +442,25 @@ function rowToProfileView(
     lastPublishedUrl = lp?.remote_url ?? null;
   } else {
     const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-    postsLast24h = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS c FROM social_publish_queue
-           WHERE account_id = ? AND status = 'PUBLISHED' AND dry_run = 0 AND published_at >= ?`
-        )
-        .get(row.id, since24h) as { c: number }
-    ).c;
-    queuedCount = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS c FROM social_publish_queue
-           WHERE account_id = ? AND status = 'SCHEDULED'`
-        )
-        .get(row.id) as { c: number }
-    ).c;
-    const lp = db
-      .prepare(
-        `SELECT published_at, remote_url FROM social_publish_queue
-         WHERE account_id = ? AND status = 'PUBLISHED' AND dry_run = 0
-         ORDER BY published_at DESC LIMIT 1`
-      )
-      .get(row.id) as { published_at: string | null; remote_url: string | null } | undefined;
+    const pRow = await db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM social_publish_queue
+       WHERE account_id = ? AND status = 'PUBLISHED' AND dry_run = 0 AND published_at >= ?`,
+      row.id,
+      since24h
+    );
+    postsLast24h = Number(pRow?.c || 0);
+    const qRow = await db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM social_publish_queue
+       WHERE account_id = ? AND status = 'SCHEDULED'`,
+      row.id
+    );
+    queuedCount = Number(qRow?.c || 0);
+    const lp = await db.get<{ published_at: string | null; remote_url: string | null }>(
+      `SELECT published_at, remote_url FROM social_publish_queue
+       WHERE account_id = ? AND status = 'PUBLISHED' AND dry_run = 0
+       ORDER BY published_at DESC LIMIT 1`,
+      row.id
+    );
     lastPublishedAt = lp?.published_at ?? null;
     lastPublishedUrl = lp?.remote_url ?? null;
   }
@@ -549,17 +541,17 @@ function rowToProfileView(
   };
 }
 
-export function listSocialProfiles(db: Database.Database): SocialAccountProfileView[] {
-  const rows = db.prepare(`SELECT * FROM social_account_profiles ORDER BY platform ASC, id ASC`).all() as RawSocialProfileRow[];
+export async function listSocialProfiles(db: AppDb): Promise<SocialAccountProfileView[]> {
+  const rows = await db.all<RawSocialProfileRow>(`SELECT * FROM social_account_profiles ORDER BY platform ASC, id ASC`);
   if (rows.length === 0) return [];
   // Zero N+1: 3 batched GROUP BY queries for the entire fleet
-  const counts = loadBatchedProfileCounts(db);
-  return rows.map((r) => rowToProfileView(db, r, counts));
+  const counts = await loadBatchedProfileCounts(db);
+  return Promise.all(rows.map((r) => rowToProfileView(db, r, counts)));
 }
 
-export function getFleetHealthMatrix(db: Database.Database) {
-  const profiles = listSocialProfiles(db);
-  const ytQuota = getYouTubeDailyQuotaStatus(db);
+export async function getFleetHealthMatrix(db: AppDb) {
+  const profiles = await listSocialProfiles(db);
+  const ytQuota = await getYouTubeDailyQuotaStatus(db);
   return {
     profiles,
     youtubeQuota: ytQuota,
@@ -581,8 +573,8 @@ export function getFleetHealthMatrix(db: Database.Database) {
   };
 }
 
-export function upsertSocialProfile(
-  db: Database.Database,
+export async function upsertSocialProfile(
+  db: AppDb,
   params: {
     id?: number;
     platform: SocialPlatform;
@@ -610,7 +602,7 @@ export function upsertSocialProfile(
     ctaVariant?: string;
     brandGroupId?: number | null;
   }
-): SocialAccountProfileView {
+): Promise<SocialAccountProfileView> {
   const policy = PLATFORM_POLICIES[params.platform];
   const safeCap = Math.max(1, Math.min(policy.dailyCapMax, Math.round(params.dailyCap)));
   const safeInterval = Math.max(policy.minIntervalFloorMinutes, Math.min(720, Math.round(params.minIntervalMinutes)));
@@ -626,9 +618,10 @@ export function upsertSocialProfile(
   const safeCtaVariant = (params.ctaVariant || '').trim().slice(0, 200);
 
   if (params.id) {
-    const existing = db.prepare(`SELECT * FROM social_account_profiles WHERE id = ?`).get(params.id) as
-      | { encrypted_credentials: string; masked_hint: string }
-      | undefined;
+    const existing = await db.get<{ encrypted_credentials: string; masked_hint: string }>(
+      `SELECT * FROM social_account_profiles WHERE id = ?`,
+      params.id
+    );
     if (!existing) throw new Error('Account profile not found.');
     let enc = existing.encrypted_credentials;
     let hint = existing.masked_hint;
@@ -650,7 +643,7 @@ export function upsertSocialProfile(
       hint = maskSecretValue(sample);
     }
 
-    db.prepare(
+    await db.run(
       `UPDATE social_account_profiles SET
          platform = ?, account_label = ?, handle = ?, language_scope = ?,
          content_types_json = ?, allowed_formats_json = ?,
@@ -661,8 +654,7 @@ export function upsertSocialProfile(
          token_expires_at = ?, gcp_project_id = ?, warmup_enabled = ?,
          account_niche = ?, watermark_label = ?, rest_days_json = ?,
          hashtag_pack_json = ?, cta_variant = ?, brand_group_id = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
+       WHERE id = ?`,
       params.platform,
       params.accountLabel.trim(),
       (params.handle || '').trim(),
@@ -690,8 +682,8 @@ export function upsertSocialProfile(
       params.brandGroupId === undefined ? null : params.brandGroupId,
       params.id
     );
-    const updated = db.prepare(`SELECT * FROM social_account_profiles WHERE id = ?`).get(params.id) as RawSocialProfileRow;
-    return rowToProfileView(db, updated);
+    const updated = await db.get<RawSocialProfileRow>(`SELECT * FROM social_account_profiles WHERE id = ?`, params.id);
+    return rowToProfileView(db, updated!);
   }
 
   let enc = '{}';
@@ -707,48 +699,45 @@ export function upsertSocialProfile(
   }
 
   const profileKey = `${params.platform}_${params.languageScope}_${crypto.randomBytes(4).toString('hex')}`;
-  const info = db
-    .prepare(
-      `INSERT INTO social_account_profiles (
-         profile_key, platform, account_label, handle, language_scope,
-         content_types_json, allowed_formats_json,
-         encrypted_credentials, masked_hint,
-         daily_cap, min_interval_minutes, window_start_ist, window_end_ist, jitter_minutes,
-         default_format, is_enabled, tos_compliance_ack, token_expires_at,
-         gcp_project_id, warmup_enabled, warmup_started_at, account_niche,
-         watermark_label, rest_days_json, hashtag_pack_json, cta_variant, brand_group_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      profileKey,
-      params.platform,
-      params.accountLabel.trim(),
-      (params.handle || '').trim(),
-      params.languageScope,
-      contentTypesJson,
-      allowedFormatsJson,
-      enc,
-      hint,
-      safeCap,
-      safeInterval,
-      params.windowStartIst || '06:00',
-      params.windowEndIst || '20:00',
-      safeJitter,
-      params.defaultFormat || 'vertical',
-      params.isEnabled ? 1 : 0,
-      params.tosComplianceAck === false ? 0 : 1,
-      params.tokenExpiresAt || null,
-      safeGcpProject,
-      safeWarmup,
-      safeNiche,
-      safeWatermark,
-      safeRestDaysJson,
-      safeHashtagPackJson,
-      safeCtaVariant,
-      params.brandGroupId ?? null
-    );
+  const info = await db.run(
+    `INSERT INTO social_account_profiles (
+       profile_key, platform, account_label, handle, language_scope,
+       content_types_json, allowed_formats_json,
+       encrypted_credentials, masked_hint,
+       daily_cap, min_interval_minutes, window_start_ist, window_end_ist, jitter_minutes,
+       default_format, is_enabled, tos_compliance_ack, token_expires_at,
+       gcp_project_id, warmup_enabled, warmup_started_at, account_niche,
+       watermark_label, rest_days_json, hashtag_pack_json, cta_variant, brand_group_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)`,
+    profileKey,
+    params.platform,
+    params.accountLabel.trim(),
+    (params.handle || '').trim(),
+    params.languageScope,
+    contentTypesJson,
+    allowedFormatsJson,
+    enc,
+    hint,
+    safeCap,
+    safeInterval,
+    params.windowStartIst || '06:00',
+    params.windowEndIst || '20:00',
+    safeJitter,
+    params.defaultFormat || 'vertical',
+    params.isEnabled ? 1 : 0,
+    params.tosComplianceAck === false ? 0 : 1,
+    params.tokenExpiresAt || null,
+    safeGcpProject,
+    safeWarmup,
+    safeNiche,
+    safeWatermark,
+    safeRestDaysJson,
+    safeHashtagPackJson,
+    safeCtaVariant,
+    params.brandGroupId ?? null
+  );
 
-  logAutomationEvent(db, {
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'account_profile',
     accountId: Number(info.lastInsertRowid),
@@ -756,8 +745,8 @@ export function upsertSocialProfile(
     message: `Created account profile: ${params.accountLabel} (${params.languageScope})`,
   });
 
-  const created = db.prepare(`SELECT * FROM social_account_profiles WHERE id = ?`).get(info.lastInsertRowid) as RawSocialProfileRow;
-  return rowToProfileView(db, created);
+  const created = await db.get<RawSocialProfileRow>(`SELECT * FROM social_account_profiles WHERE id = ?`, info.lastInsertRowid);
+  return rowToProfileView(db, created!);
 }
 
 // ---------------- BRAND SETS (MAIN IDs: 100% ISOLATED STUDIOS) ----------------
@@ -792,33 +781,29 @@ interface RawBrandGroupRow {
   updated_at?: string | null;
 }
 
-export function listBrandGroups(db: Database.Database): BrandGroupView[] {
-  const rows = db.prepare(`SELECT * FROM brand_groups ORDER BY id ASC`).all() as RawBrandGroupRow[];
+export async function listBrandGroups(db: AppDb): Promise<BrandGroupView[]> {
+  const rows = await db.all<RawBrandGroupRow>(`SELECT * FROM brand_groups ORDER BY id ASC`);
   if (rows.length === 0) return [];
-  const profiles = listSocialProfiles(db);
+  const profiles = await listSocialProfiles(db);
 
-  const designRows = db
-    .prepare(
-      `SELECT brand_group_id,
-              COUNT(*) AS total,
-              SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active
-       FROM brand_designs
-       GROUP BY brand_group_id`
-    )
-    .all() as Array<{ brand_group_id: number; total: number; active: number }>;
+  const designRows = await db.all<{ brand_group_id: number; total: number; active: number }>(
+    `SELECT brand_group_id,
+            COUNT(*) AS total,
+            SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active
+     FROM brand_designs
+     GROUP BY brand_group_id`
+  );
   const designMap = new Map(designRows.map((d) => [d.brand_group_id, { total: Number(d.total || 0), active: Number(d.active || 0) }]));
 
-  const hookRows = db
-    .prepare(
-      `SELECT brand_group_id,
-              SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS total_active,
-              SUM(CASE WHEN is_active = 1 AND language = 'hi' THEN 1 ELSE 0 END) AS active_hi,
-              SUM(CASE WHEN is_active = 1 AND language = 'en' THEN 1 ELSE 0 END) AS active_en
-       FROM phrases
-       WHERE brand_group_id IS NOT NULL AND category IN ('hook', 'reel_hook_3rashi', 'opening_hook')
-       GROUP BY brand_group_id`
-    )
-    .all() as Array<{ brand_group_id: number; total_active: number; active_hi: number; active_en: number }>;
+  const hookRows = await db.all<{ brand_group_id: number; total_active: number; active_hi: number; active_en: number }>(
+    `SELECT brand_group_id,
+            SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS total_active,
+            SUM(CASE WHEN is_active = 1 AND language = 'hi' THEN 1 ELSE 0 END) AS active_hi,
+            SUM(CASE WHEN is_active = 1 AND language = 'en' THEN 1 ELSE 0 END) AS active_en
+     FROM phrases
+     WHERE brand_group_id IS NOT NULL AND category IN ('hook', 'reel_hook_3rashi', 'opening_hook')
+     GROUP BY brand_group_id`
+  );
   const hookMap = new Map(
     hookRows.map((h) => [
       h.brand_group_id,
@@ -827,24 +812,21 @@ export function listBrandGroups(db: Database.Database): BrandGroupView[] {
   );
 
   const todayIst = getNowIstParts().dateIst;
-  const queuedStats = db
-    .prepare(
-      `SELECT COALESCE(brand_group_id, 0) AS bg_id,
-              SUM(CASE WHEN status IN ('SCHEDULED', 'UPLOADING') THEN 1 ELSE 0 END) AS queued,
-              SUM(CASE WHEN status = 'PUBLISHED' AND scheduled_date_ist = ? THEN 1 ELSE 0 END) AS posted_today
-       FROM social_publish_queue
-       WHERE brand_group_id IS NOT NULL
-       GROUP BY brand_group_id`
-    )
-    .all(todayIst) as Array<{ bg_id: number; queued: number; posted_today: number }>;
-  const statsMap = new Map(queuedStats.map((s) => [s.bg_id, { queued: s.queued || 0, postedToday: s.posted_today || 0 }]));
+  const queuedStats = await db.all<{ bg_id: number; queued: number; posted_today: number }>(
+    `SELECT COALESCE(brand_group_id, 0) AS bg_id,
+            SUM(CASE WHEN status IN ('SCHEDULED', 'UPLOADING') THEN 1 ELSE 0 END) AS queued,
+            SUM(CASE WHEN status = 'PUBLISHED' AND scheduled_date_ist = ? THEN 1 ELSE 0 END) AS posted_today
+     FROM social_publish_queue
+     WHERE brand_group_id IS NOT NULL
+     GROUP BY brand_group_id`,
+    todayIst
+  );
+  const statsMap = new Map(queuedStats.map((s) => [s.bg_id, { queued: Number(s.queued || 0), postedToday: Number(s.posted_today || 0) }]));
 
-  const activeRenders = db
-    .prepare(
-      `SELECT input_manifest FROM render_jobs
-       WHERE job_type = 'daily_auto_video' AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
-    )
-    .all() as Array<{ input_manifest: string }>;
+  const activeRenders = await db.all<{ input_manifest: string }>(
+    `SELECT input_manifest FROM render_jobs
+     WHERE job_type = 'daily_auto_video' AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
+  );
   const renderCountMap = new Map<number, number>();
   for (const r of activeRenders) {
     try {
@@ -939,8 +921,8 @@ export function listBrandGroups(db: Database.Database): BrandGroupView[] {
   });
 }
 
-export function upsertBrandGroup(
-  db: Database.Database,
+export async function upsertBrandGroup(
+  db: AppDb,
   params: {
     id?: number;
     name: string;
@@ -971,7 +953,7 @@ export function upsertBrandGroup(
     starterHookPack?: 'none' | StarterHookPack;
     notes?: string;
   }
-): BrandGroupView {
+): Promise<BrandGroupView> {
   const safeName = params.name.trim().slice(0, 80);
   if (!safeName) throw new Error('Brand name is required.');
   const lang: AccountLanguageScope = params.languageScope || 'hi';
@@ -1011,9 +993,9 @@ export function upsertBrandGroup(
     params.contentTypes && params.contentTypes.length > 0 ? params.contentTypes : ['panchang', 'rashifal', 'numerology', 'knowledge']
   );
 
-  const tx = db.transaction(() => {
+  const saved = await db.transaction(async (tx) => {
     if (params.id) {
-      const existing = db.prepare(`SELECT * FROM brand_groups WHERE id = ?`).get(params.id) as RawBrandGroupRow | undefined;
+      const existing = await tx.get<RawBrandGroupRow>(`SELECT * FROM brand_groups WHERE id = ?`, params.id);
       if (!existing) throw new Error('Brand not found.');
 
       const resolvedUpdateIdentity = resolveBrandIdentity({
@@ -1027,7 +1009,7 @@ export function upsertBrandGroup(
         hashtagBase: params.hashtagBase !== undefined ? params.hashtagBase : existing.hashtag_base,
       });
 
-      db.prepare(
+      await tx.run(
         `UPDATE brand_groups SET
            name = ?, language_scope = ?, content_types_json = ?, sign_mode = ?,
            video_format = ?, voice_provider = ?, include_videos = ?,
@@ -1038,8 +1020,7 @@ export function upsertBrandGroup(
            hashtag_base = ?, rotation_pool = ?, rotation_lord_key = ?,
            avoid_same_day_repeats = ?, avoid_prev_day_streak = ?,
            notes = ?, updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(
+         WHERE id = ?`,
         safeName,
         lang,
         typesJson,
@@ -1071,47 +1052,44 @@ export function upsertBrandGroup(
     }
 
     const groupKey = `brand_${crypto.randomBytes(4).toString('hex')}`;
-    const info = db
-      .prepare(
-        `INSERT INTO brand_groups (
-           group_key, name, language_scope, content_types_json, sign_mode,
-           video_format, voice_provider, include_videos, include_carousels,
-           include_images, is_enabled, auto_generate_enabled, auto_post_enabled,
-           brand_wordmark, handle_label, website_label, cta_tagline,
-           cta_subscribe_label, cta_subscribe_sub, hashtag_base,
-           rotation_pool, rotation_lord_key, avoid_same_day_repeats, avoid_prev_day_streak, notes
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        groupKey,
-        safeName,
-        lang,
-        typesJson,
-        signMode,
-        videoFormat,
-        voiceProvider,
-        incVid,
-        incCar,
-        incImg,
-        autoGen,
-        autoGen,
-        autoPost,
-        identity.brandWordmark,
-        identity.handleLabel,
-        identity.websiteLabel,
-        identity.ctaTagline,
-        identity.ctaSubscribeLabel,
-        identity.ctaSubscribeSub,
-        identity.hashtagBase,
-        rotationPool,
-        rotationLordKey,
-        avoidSameDay,
-        avoidPrevStreak,
-        notes
-      );
+    const info = await tx.run(
+      `INSERT INTO brand_groups (
+         group_key, name, language_scope, content_types_json, sign_mode,
+         video_format, voice_provider, include_videos, include_carousels,
+         include_images, is_enabled, auto_generate_enabled, auto_post_enabled,
+         brand_wordmark, handle_label, website_label, cta_tagline,
+         cta_subscribe_label, cta_subscribe_sub, hashtag_base,
+         rotation_pool, rotation_lord_key, avoid_same_day_repeats, avoid_prev_day_streak, notes
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      groupKey,
+      safeName,
+      lang,
+      typesJson,
+      signMode,
+      videoFormat,
+      voiceProvider,
+      incVid,
+      incCar,
+      incImg,
+      autoGen,
+      autoGen,
+      autoPost,
+      identity.brandWordmark,
+      identity.handleLabel,
+      identity.websiteLabel,
+      identity.ctaTagline,
+      identity.ctaSubscribeLabel,
+      identity.ctaSubscribeSub,
+      identity.hashtagBase,
+      rotationPool,
+      rotationLordKey,
+      avoidSameDay,
+      avoidPrevStreak,
+      notes
+    );
 
     const newId = Number(info.lastInsertRowid);
-    logAutomationEvent(db, {
+    await logAutomationEvent(tx, {
       level: 'info',
       category: 'brand_group',
       message: `Created isolated Brand "${safeName}" (${identity.handleLabel}, ID ${newId}).`,
@@ -1119,28 +1097,33 @@ export function upsertBrandGroup(
     return { id: newId, isNew: true };
   });
 
-  const saved = tx();
   if (saved.isNew) {
     if (params.starterDesignPreset && params.starterDesignPreset !== 'none') {
-      importBrandDesignPack(db, saved.id, params.starterDesignPreset, params.starterLordKey);
+      await importBrandDesignPack(db, saved.id, params.starterDesignPreset, params.starterLordKey);
     }
     if (params.starterHookPack && params.starterHookPack !== 'none') {
-      importStarterHooksForBrand(db, saved.id, params.starterHookPack);
+      await importStarterHooksForBrand(db, saved.id, params.starterHookPack);
     }
   }
-  return listBrandGroups(db).find((g) => g.id === saved.id)!;
+  const allGroups = await listBrandGroups(db);
+  return allGroups.find((g) => g.id === saved.id)!;
 }
 
-export function setBrandGroupControls(
-  db: Database.Database,
+export async function setBrandGroupControls(
+  db: AppDb,
   id: number,
   controls: { autoGenerateEnabled?: boolean; autoPostEnabled?: boolean; pauseAll?: boolean }
-): BrandGroupView {
-  const existing = db
-    .prepare(`SELECT id, name, auto_generate_enabled, auto_post_enabled, is_enabled FROM brand_groups WHERE id = ?`)
-    .get(id) as
-    | { id: number; name: string; auto_generate_enabled: number; auto_post_enabled: number; is_enabled: number }
-    | undefined;
+): Promise<BrandGroupView> {
+  const existing = await db.get<{
+    id: number;
+    name: string;
+    auto_generate_enabled: number;
+    auto_post_enabled: number;
+    is_enabled: number;
+  }>(
+    `SELECT id, name, auto_generate_enabled, auto_post_enabled, is_enabled FROM brand_groups WHERE id = ?`,
+    id
+  );
   if (!existing) throw new Error('Brand not found.');
 
   let nextGen = existing.auto_generate_enabled ?? existing.is_enabled;
@@ -1154,42 +1137,46 @@ export function setBrandGroupControls(
     if (typeof controls.autoPostEnabled === 'boolean') nextPost = controls.autoPostEnabled ? 1 : 0;
   }
 
-  db.prepare(
+  await db.run(
     `UPDATE brand_groups
      SET is_enabled = ?, auto_generate_enabled = ?, auto_post_enabled = ?, updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(nextGen, nextGen, nextPost, id);
+     WHERE id = ?`,
+    nextGen,
+    nextGen,
+    nextPost,
+    id
+  );
 
-  logAutomationEvent(db, {
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'brand_controls',
     message: `Updated "${existing.name}" controls — Auto-Generate: ${nextGen ? 'ON' : 'OFF'}, Auto-Post: ${nextPost ? 'ON' : 'OFF'}.`,
   });
 
-  return listBrandGroups(db).find((g) => g.id === id)!;
+  const allGroups = await listBrandGroups(db);
+  return allGroups.find((g) => g.id === id)!;
 }
 
-export function deleteBrandGroup(db: Database.Database, id: number): void {
-  const tx = db.transaction(() => {
-    db.prepare(`DELETE FROM brand_designs WHERE brand_group_id = ?`).run(id);
-    db.prepare(`DELETE FROM phrase_history WHERE brand_group_id = ?`).run(id);
-    db.prepare(`DELETE FROM prediction_history WHERE brand_group_id = ?`).run(id);
-    db.prepare(`DELETE FROM phrases WHERE brand_group_id = ?`).run(id);
-    db.prepare(`UPDATE social_account_profiles SET brand_group_id = NULL WHERE brand_group_id = ?`).run(id);
-    db.prepare(`DELETE FROM brand_groups WHERE id = ?`).run(id);
+export async function deleteBrandGroup(db: AppDb, id: number): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.run(`DELETE FROM brand_designs WHERE brand_group_id = ?`, id);
+    await tx.run(`DELETE FROM phrase_history WHERE brand_group_id = ?`, id);
+    await tx.run(`DELETE FROM prediction_history WHERE brand_group_id = ?`, id);
+    await tx.run(`DELETE FROM phrases WHERE brand_group_id = ?`, id);
+    await tx.run(`UPDATE social_account_profiles SET brand_group_id = NULL WHERE brand_group_id = ?`, id);
+    await tx.run(`DELETE FROM brand_groups WHERE id = ?`, id);
   });
-  tx();
-  logAutomationEvent(db, {
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'brand_group',
     message: `Deleted Brand ID ${id} and purged its isolated designs/hooks while keeping linked social profiles intact.`,
   });
 }
 
-export function deleteSocialProfile(db: Database.Database, id: number): void {
-  db.prepare(`UPDATE social_publish_queue SET status = 'CANCELLED' WHERE account_id = ? AND status = 'SCHEDULED'`).run(id);
-  db.prepare(`DELETE FROM social_account_profiles WHERE id = ?`).run(id);
-  logAutomationEvent(db, {
+export async function deleteSocialProfile(db: AppDb, id: number): Promise<void> {
+  await db.run(`UPDATE social_publish_queue SET status = 'CANCELLED' WHERE account_id = ? AND status = 'SCHEDULED'`, id);
+  await db.run(`DELETE FROM social_account_profiles WHERE id = ?`, id);
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'account_profile',
     accountId: id,
@@ -1197,13 +1184,14 @@ export function deleteSocialProfile(db: Database.Database, id: number): void {
   });
 }
 
-export function resetSocialProfileHealth(db: Database.Database, id: number): void {
-  db.prepare(
+export async function resetSocialProfileHealth(db: AppDb, id: number): Promise<void> {
+  await db.run(
     `UPDATE social_account_profiles
      SET is_paused_by_health = 0, consecutive_failures = 0, last_error = NULL, updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(id);
-  logAutomationEvent(db, {
+     WHERE id = ?`,
+    id
+  );
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'account_health',
     accountId: id,
@@ -1211,13 +1199,14 @@ export function resetSocialProfileHealth(db: Database.Database, id: number): voi
   });
 }
 
-export function clearSocialProfilePolicyLock(db: Database.Database, id: number): void {
-  db.prepare(
+export async function clearSocialProfilePolicyLock(db: AppDb, id: number): Promise<void> {
+  await db.run(
     `UPDATE social_account_profiles
      SET policy_paused = 0, is_paused_by_health = 0, consecutive_failures = 0, last_error = NULL, updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(id);
-  logAutomationEvent(db, {
+     WHERE id = ?`,
+    id
+  );
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'policy_review',
     accountId: id,
@@ -1225,13 +1214,11 @@ export function clearSocialProfilePolicyLock(db: Database.Database, id: number):
   });
 }
 
-function getProfileCredentials(db: Database.Database, accountId: number): {
-  profile: Parameters<typeof rowToProfileView>[1];
+async function getProfileCredentials(db: AppDb, accountId: number): Promise<{
+  profile: RawSocialProfileRow;
   creds: Record<string, string> | null;
-} {
-  const profile = db.prepare(`SELECT * FROM social_account_profiles WHERE id = ?`).get(accountId) as
-    | Parameters<typeof rowToProfileView>[1]
-    | undefined;
+}> {
+  const profile = await db.get<RawSocialProfileRow>(`SELECT * FROM social_account_profiles WHERE id = ?`, accountId);
   if (!profile) throw new Error(`Account profile #${accountId} not found.`);
   if (!profile.encrypted_credentials || profile.encrypted_credentials === '{}') {
     return { profile, creds: null };
@@ -1244,10 +1231,10 @@ function getProfileCredentials(db: Database.Database, accountId: number): {
 }
 
 export async function verifySocialProfileConnection(
-  db: Database.Database,
+  db: AppDb,
   accountId: number
 ): Promise<{ ok: boolean; details: string; handle?: string }> {
-  const { profile, creds } = getProfileCredentials(db, accountId);
+  const { profile, creds } = await getProfileCredentials(db, accountId);
   if (!creds) return { ok: false, details: 'No API keys saved for this account yet. Click Edit to add them.' };
 
   try {
@@ -1273,7 +1260,11 @@ export async function verifySocialProfileConnection(
       const chanJson = (await chanRes.json()) as { items?: Array<{ snippet?: { title?: string } }>; error?: { message?: string } };
       if (!chanRes.ok || !chanJson.items?.length) throw new Error(chanJson.error?.message || 'Connected to Google, but could not find a YouTube channel for this login.');
       const title = chanJson.items[0].snippet?.title || profile.account_label;
-      db.prepare(`UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`).run(title, accountId);
+      await db.run(
+        `UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`,
+        title,
+        accountId
+      );
       return { ok: true, handle: title, details: `Connected to YouTube channel: ${title}` };
     }
 
@@ -1289,7 +1280,11 @@ export async function verifySocialProfileConnection(
       const data = (await res.json()) as { id?: string; username?: string; error?: { message?: string } };
       if (!res.ok || !data.id) throw new Error(data.error?.message || 'Instagram rejected the Account ID or Access Token.');
       const handle = data.username ? `@${data.username}` : data.id;
-      db.prepare(`UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`).run(handle, accountId);
+      await db.run(
+        `UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`,
+        handle,
+        accountId
+      );
       const hasHttpsAppUrl = Boolean(config.appUrl && config.appUrl.startsWith('https://') && !config.appUrl.includes('localhost') && !config.appUrl.includes('127.0.0.1'));
       return {
         ok: true,
@@ -1312,7 +1307,11 @@ export async function verifySocialProfileConnection(
       const data = (await res.json()) as { id?: string; name?: string; error?: { message?: string } };
       if (!res.ok || !data.id) throw new Error(data.error?.message || 'Facebook rejected the Page ID or Page Access Token.');
       const handle = data.name || data.id;
-      db.prepare(`UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`).run(handle, accountId);
+      await db.run(
+        `UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`,
+        handle,
+        accountId
+      );
       return { ok: true, handle, details: `Connected to Facebook Page: ${handle}` };
     }
 
@@ -1335,11 +1334,15 @@ export async function verifySocialProfileConnection(
     const data = (await res.json()) as { data?: { username?: string }; detail?: string };
     if (!res.ok || !data.data?.username) throw new Error(data.detail || 'X (Twitter) rejected these API keys.');
     const handle = `@${data.data.username}`;
-    db.prepare(`UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`).run(handle, accountId);
+    await db.run(
+      `UPDATE social_account_profiles SET handle = ?, last_verified_at = datetime('now'), last_error = NULL, consecutive_failures = 0, is_paused_by_health = 0 WHERE id = ?`,
+      handle,
+      accountId
+    );
     return { ok: true, handle, details: `Connected to X account: ${handle}` };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    db.prepare(`UPDATE social_account_profiles SET last_error = ? WHERE id = ?`).run(msg, accountId);
+    await db.run(`UPDATE social_account_profiles SET last_error = ? WHERE id = ?`, msg, accountId);
     return { ok: false, details: msg };
   }
 }
@@ -1354,10 +1357,10 @@ export interface YouTubeProjectQuotaItem {
   channelCount: number;
 }
 
-export function getYouTubeDailyQuotaStatus(
-  db: Database.Database,
+export async function getYouTubeDailyQuotaStatus(
+  db: AppDb,
   gcpProjectId?: string
-): {
+): Promise<{
   dateUtc: string;
   gcpProjectId: string;
   unitsUsed: number;
@@ -1365,30 +1368,27 @@ export function getYouTubeDailyQuotaStatus(
   dailyLimit: number;
   remainingUploads: number;
   byProject: YouTubeProjectQuotaItem[];
-} {
+}> {
   const dateUtc = new Date().toISOString().slice(0, 10);
-  const auto = getAutopilotConfig(db);
+  const auto = await getAutopilotConfig(db);
   const limit = Math.max(1600, auto.youtubeDailyQuotaLimit || 10000);
 
-  const projectCounts = db
-    .prepare(
-      `SELECT COALESCE(NULLIF(gcp_project_id, ''), 'default') AS gcp_project_id, COUNT(*) AS cnt
-       FROM social_account_profiles
-       WHERE platform = 'youtube'
-       GROUP BY COALESCE(NULLIF(gcp_project_id, ''), 'default')`
-    )
-    .all() as Array<{ gcp_project_id: string; cnt: number }>;
+  const projectCounts = await db.all<{ gcp_project_id: string; cnt: number }>(
+    `SELECT COALESCE(NULLIF(gcp_project_id, ''), 'default') AS gcp_project_id, COUNT(*) AS cnt
+     FROM social_account_profiles
+     WHERE platform = 'youtube'
+     GROUP BY COALESCE(NULLIF(gcp_project_id, ''), 'default')`
+  );
 
-  const usageRows = db
-    .prepare(
-      `SELECT COALESCE(NULLIF(gcp_project_id, ''), 'default') AS gcp_project_id,
-              COALESCE(SUM(units_used), 0) AS units,
-              COALESCE(SUM(uploads_count), 0) AS uploads
-       FROM youtube_quota_usage
-       WHERE date_utc = ?
-       GROUP BY COALESCE(NULLIF(gcp_project_id, ''), 'default')`
-    )
-    .all(dateUtc) as Array<{ gcp_project_id: string; units: number; uploads: number }>;
+  const usageRows = await db.all<{ gcp_project_id: string; units: number; uploads: number }>(
+    `SELECT COALESCE(NULLIF(gcp_project_id, ''), 'default') AS gcp_project_id,
+            COALESCE(SUM(units_used), 0) AS units,
+            COALESCE(SUM(uploads_count), 0) AS uploads
+     FROM youtube_quota_usage
+     WHERE date_utc = ?
+     GROUP BY COALESCE(NULLIF(gcp_project_id, ''), 'default')`,
+    dateUtc
+  );
 
   const projectSet = new Set<string>(['default']);
   const countMap = new Map<string, number>();
@@ -1396,11 +1396,11 @@ export function getYouTubeDailyQuotaStatus(
 
   for (const r of projectCounts) {
     projectSet.add(r.gcp_project_id);
-    countMap.set(r.gcp_project_id, r.cnt);
+    countMap.set(r.gcp_project_id, Number(r.cnt || 0));
   }
   for (const r of usageRows) {
     projectSet.add(r.gcp_project_id);
-    usageMap.set(r.gcp_project_id, { units: r.units, uploads: r.uploads });
+    usageMap.set(r.gcp_project_id, { units: Number(r.units || 0), uploads: Number(r.uploads || 0) });
   }
   if (gcpProjectId) projectSet.add(gcpProjectId);
 
@@ -1439,17 +1439,20 @@ export function getYouTubeDailyQuotaStatus(
   };
 }
 
-function recordYouTubeQuotaUpload(db: Database.Database, accountId: number, gcpProjectId = 'default'): void {
+async function recordYouTubeQuotaUpload(db: AppDb, accountId: number, gcpProjectId = 'default'): Promise<void> {
   const dateUtc = new Date().toISOString().slice(0, 10);
   const safeProj = (gcpProjectId || 'default').trim() || 'default';
-  db.prepare(
+  await db.run(
     `INSERT INTO youtube_quota_usage (date_utc, account_id, gcp_project_id, units_used, uploads_count)
      VALUES (?, ?, ?, 1600, 1)
      ON CONFLICT(date_utc, account_id) DO UPDATE SET
        gcp_project_id = excluded.gcp_project_id,
-       units_used = units_used + 1600,
-       uploads_count = uploads_count + 1`
-  ).run(dateUtc, accountId, safeProj);
+       units_used = youtube_quota_usage.units_used + 1600,
+       uploads_count = youtube_quota_usage.uploads_count + 1`,
+    dateUtc,
+    accountId,
+    safeProj
+  );
 }
 
 // ---------------- OFFICIAL MULTI-MEDIA API PUBLISHERS ----------------
@@ -1461,7 +1464,7 @@ function buildPublicAssetUrl(deckKey: string, slideIndex: number): string {
 }
 
 export async function publishMediaToAccount(
-  db: Database.Database,
+  db: AppDb,
   params: {
     accountId: number;
     jobId: string;
@@ -1474,7 +1477,7 @@ export async function publishMediaToAccount(
     deckKey?: string;
   }
 ): Promise<{ remotePostId: string; remoteUrl: string }> {
-  const { profile, creds } = getProfileCredentials(db, params.accountId);
+  const { profile, creds } = await getProfileCredentials(db, params.accountId);
   if (!creds) throw new Error(`Credentials missing for account ${profile.account_label}.`);
 
   const formatted = formatCompliantPostCopy({
@@ -1487,10 +1490,11 @@ export async function publishMediaToAccount(
     throw new Error(`Media file missing for job ${params.jobId} (${params.mediaType}).`);
   }
 
-  const captureMetaUsage = (res: Response) => {
+  const captureMetaUsage = async (res: Response) => {
     const parsed = parseMetaRateLimitHeaders(res.headers);
     if (parsed.maxUsagePct > 0) {
-      db.prepare(`UPDATE social_account_profiles SET rate_limit_usage_pct = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      await db.run(
+        `UPDATE social_account_profiles SET rate_limit_usage_pct = ?, updated_at = datetime('now') WHERE id = ?`,
         parsed.maxUsagePct,
         params.accountId
       );
@@ -1529,7 +1533,7 @@ export async function publishMediaToAccount(
         body: new URLSearchParams({ creation_id: createJson.id, access_token: token }),
       });
       const pubJson = (await pubRes.json()) as { id?: string; error?: { message?: string } };
-      captureMetaUsage(pubRes);
+      await captureMetaUsage(pubRes);
       if (!pubRes.ok || !pubJson.id) throw new Error(pubJson.error?.message || 'IG Reels publish failed.');
       return { remotePostId: pubJson.id, remoteUrl: `https://www.instagram.com/reel/${pubJson.id}/` };
     }
@@ -1550,7 +1554,7 @@ export async function publishMediaToAccount(
         body: new URLSearchParams({ creation_id: createJson.id, access_token: token }),
       });
       const pubJson = (await pubRes.json()) as { id?: string; error?: { message?: string } };
-      captureMetaUsage(pubRes);
+      await captureMetaUsage(pubRes);
       if (!pubRes.ok || !pubJson.id) throw new Error(pubJson.error?.message || 'IG Image publish failed.');
       return { remotePostId: pubJson.id, remoteUrl: `https://www.instagram.com/p/${pubJson.id}/` };
     }
@@ -1588,7 +1592,7 @@ export async function publishMediaToAccount(
       body: new URLSearchParams({ creation_id: parentJson.id, access_token: token }),
     });
     const pubJson = (await pubRes.json()) as { id?: string; error?: { message?: string } };
-    captureMetaUsage(pubRes);
+    await captureMetaUsage(pubRes);
     if (!pubRes.ok || !pubJson.id) throw new Error(pubJson.error?.message || 'IG carousel publish failed.');
     return { remotePostId: pubJson.id, remoteUrl: `https://www.instagram.com/p/${pubJson.id}/` };
   }
@@ -1606,7 +1610,7 @@ export async function publishMediaToAccount(
       fd.append('source', videoBlob, `${params.jobId}.mp4`);
       const res = await fetch(`https://graph-video.facebook.com/v21.0/${encodeURIComponent(pageId)}/videos`, { method: 'POST', body: fd });
       const json = (await res.json()) as { id?: string; error?: { message?: string } };
-      captureMetaUsage(res);
+      await captureMetaUsage(res);
       if (!res.ok || !json.id) throw new Error(json.error?.message || 'FB Page video upload failed.');
       return { remotePostId: json.id, remoteUrl: `https://www.facebook.com/${pageId}/videos/${json.id}` };
     }
@@ -1619,7 +1623,7 @@ export async function publishMediaToAccount(
       fd.append('source', imageBlob, `${params.jobId}.png`);
       const res = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}/photos`, { method: 'POST', body: fd });
       const json = (await res.json()) as { id?: string; post_id?: string; error?: { message?: string } };
-      captureMetaUsage(res);
+      await captureMetaUsage(res);
       if (!res.ok || !json.id) throw new Error(json.error?.message || 'FB Page photo upload failed.');
       return { remotePostId: json.post_id || json.id, remoteUrl: `https://www.facebook.com/${json.post_id || json.id}` };
     }
@@ -1645,7 +1649,7 @@ export async function publishMediaToAccount(
       body,
     });
     const feedJson = (await feedRes.json()) as { id?: string; error?: { message?: string } };
-    captureMetaUsage(feedRes);
+    await captureMetaUsage(feedRes);
     if (!feedRes.ok || !feedJson.id) throw new Error(feedJson.error?.message || 'FB multi-photo feed post failed.');
     return { remotePostId: feedJson.id, remoteUrl: `https://www.facebook.com/${feedJson.id}` };
   }
@@ -1655,7 +1659,7 @@ export async function publishMediaToAccount(
       throw new Error('YouTube Data API v3 supports video uploads only (not carousels/images).');
     }
     const projId = profile.gcp_project_id || 'default';
-    const quota = getYouTubeDailyQuotaStatus(db, projId);
+    const quota = await getYouTubeDailyQuotaStatus(db, projId);
     if (quota.remainingUploads < 1) {
       throw new Error(`YouTube daily project quota reached for "${projId}" (${quota.unitsUsed}/${quota.dailyLimit} units).`);
     }
@@ -1707,7 +1711,7 @@ export async function publishMediaToAccount(
     } as RequestInit & { duplex: 'half' });
     const upJson = (await upRes.json()) as { id?: string; error?: { message?: string } };
     if (!upRes.ok || !upJson.id) throw new Error(upJson.error?.message || 'YouTube MP4 upload failed.');
-    recordYouTubeQuotaUpload(db, params.accountId, profile.gcp_project_id || 'default');
+    await recordYouTubeQuotaUpload(db, params.accountId, profile.gcp_project_id || 'default');
     return {
       remotePostId: upJson.id,
       remoteUrl: params.format === 'vertical' ? `https://www.youtube.com/shorts/${upJson.id}` : `https://www.youtube.com/watch?v=${upJson.id}`,
@@ -1969,15 +1973,15 @@ function buildAccountUniquePostCopy(params: {
   return { title: uniqueTitle, caption: uniqueCaption, hashtags: uniqueHashtags, contentHash };
 }
 
-export function bulkUpdateSocialProfiles(
-  db: Database.Database,
+export async function bulkUpdateSocialProfiles(
+  db: AppDb,
   params: {
     action: 'enable' | 'pause' | 'reset_health' | 'set_cap' | 'set_gap';
     platform?: SocialPlatform;
     accountIds?: number[];
     value?: number;
   }
-): { updatedCount: number; message: string } {
+): Promise<{ updatedCount: number; message: string }> {
   const whereClauses: string[] = [];
   const args: Array<string | number> = [];
 
@@ -1998,39 +2002,42 @@ export function bulkUpdateSocialProfiles(
   let info: { changes: number };
 
   if (params.action === 'enable') {
-    info = db.prepare(`UPDATE social_account_profiles SET is_enabled = 1, updated_at = datetime('now') ${whereSql}`).run(...args);
+    info = await db.run(`UPDATE social_account_profiles SET is_enabled = 1, updated_at = datetime('now') ${whereSql}`, ...args);
     return { updatedCount: info.changes, message: `Turned on ${info.changes} account(s).` };
   }
   if (params.action === 'pause') {
-    info = db.prepare(`UPDATE social_account_profiles SET is_enabled = 0, updated_at = datetime('now') ${whereSql}`).run(...args);
+    info = await db.run(`UPDATE social_account_profiles SET is_enabled = 0, updated_at = datetime('now') ${whereSql}`, ...args);
     return { updatedCount: info.changes, message: `Paused ${info.changes} account(s).` };
   }
   if (params.action === 'reset_health') {
-    info = db
-      .prepare(
-        `UPDATE social_account_profiles
-         SET is_paused_by_health = 0, consecutive_failures = 0, last_error = NULL, updated_at = datetime('now')
-         ${whereSql}`
-      )
-      .run(...args);
+    info = await db.run(
+      `UPDATE social_account_profiles
+       SET is_paused_by_health = 0, consecutive_failures = 0, last_error = NULL, updated_at = datetime('now')
+       ${whereSql}`,
+      ...args
+    );
     return { updatedCount: info.changes, message: `Cleared error pause for ${info.changes} account(s).` };
   }
   if (params.action === 'set_cap') {
     const cap = Math.max(1, Math.min(25, Math.round(Number(params.value || 4))));
-    info = db
-      .prepare(`UPDATE social_account_profiles SET daily_cap = ?, updated_at = datetime('now') ${whereSql}`)
-      .run(cap, ...args);
+    info = await db.run(
+      `UPDATE social_account_profiles SET daily_cap = ?, updated_at = datetime('now') ${whereSql}`,
+      cap,
+      ...args
+    );
     return { updatedCount: info.changes, message: `Set daily limit to ${cap} posts/day for ${info.changes} account(s).` };
   }
   const gap = Math.max(15, Math.min(720, Math.round(Number(params.value || 60))));
-  info = db
-    .prepare(`UPDATE social_account_profiles SET min_interval_minutes = ?, updated_at = datetime('now') ${whereSql}`)
-    .run(gap, ...args);
+  info = await db.run(
+    `UPDATE social_account_profiles SET min_interval_minutes = ?, updated_at = datetime('now') ${whereSql}`,
+    gap,
+    ...args
+  );
   return { updatedCount: info.changes, message: `Set wait time between posts to ${gap} min for ${info.changes} account(s).` };
 }
 
-export function queueDeckToMatchingAccounts(
-  db: Database.Database,
+export async function queueDeckToMatchingAccounts(
+  db: AppDb,
   params: {
     deckId: number;
     accountIds?: number[];
@@ -2038,30 +2045,28 @@ export function queueDeckToMatchingAccounts(
     dateIst?: string;
     dryRun?: boolean;
   }
-): { scheduledCount: number; skippedReasons: string[] } {
-  const deck = db.prepare(`SELECT * FROM image_carousels WHERE id = ?`).get(params.deckId) as
-    | {
-        id: number;
-        deck_key: string;
-        date: string;
-        media_type: 'image' | 'carousel';
-        content_type: AccountContentType;
-        sign_or_number: string;
-        language: AccountLanguageScope;
-        format: string;
-        title: string;
-        caption: string;
-        hashtags: string;
-        file_paths_json: string;
-        content_hash: string;
-        brand_group_id?: number | null;
-        category_id?: number | null;
-      }
-    | undefined;
+): Promise<{ scheduledCount: number; skippedReasons: string[] }> {
+  const deck = await db.get<{
+    id: number;
+    deck_key: string;
+    date: string;
+    media_type: 'image' | 'carousel';
+    content_type: AccountContentType;
+    sign_or_number: string;
+    language: AccountLanguageScope;
+    format: string;
+    title: string;
+    caption: string;
+    hashtags: string;
+    file_paths_json: string;
+    content_hash: string;
+    brand_group_id?: number | null;
+    category_id?: number | null;
+  }>(`SELECT * FROM image_carousels WHERE id = ?`, params.deckId);
   if (!deck) return { scheduledCount: 0, skippedReasons: ['Carousel/image deck not found.'] };
 
-  const auto = getAutopilotConfig(db);
-  const profiles = listSocialProfiles(db);
+  const auto = await getAutopilotConfig(db);
+  const profiles = await listSocialProfiles(db);
   const effectiveGroupId = params.brandGroupId !== undefined ? params.brandGroupId : (deck.brand_group_id ?? null);
   const matchesDeckLanguage = (profileLang: AccountLanguageScope) =>
     deck.language === 'common' || profileLang === 'common' || profileLang === deck.language;
@@ -2118,18 +2123,22 @@ export function queueDeckToMatchingAccounts(
       dateIst,
     });
     const idempotencyKey = `${acc.id}:${copy.contentHash}:${dateIst}`;
-    const dup = db
-      .prepare(`SELECT id FROM social_publish_queue WHERE idempotency_key = ? OR (account_id = ? AND content_hash = ? AND status IN ('SCHEDULED','UPLOADING','PUBLISHED')) LIMIT 1`)
-      .get(idempotencyKey, acc.id, copy.contentHash);
+    const dup = await db.get<{ id: number }>(
+      `SELECT id FROM social_publish_queue WHERE idempotency_key = ? OR (account_id = ? AND content_hash = ? AND status IN ('SCHEDULED','UPLOADING','PUBLISHED')) LIMIT 1`,
+      idempotencyKey,
+      acc.id,
+      copy.contentHash
+    );
     if (dup) {
       skippedReasons.push(`${acc.accountLabel}: duplicate content already queued or published.`);
       continue;
     }
-    const dayQueued = (
-      db
-        .prepare(`SELECT COUNT(*) AS c FROM social_publish_queue WHERE account_id = ? AND scheduled_date_ist = ? AND status IN ('SCHEDULED','UPLOADING','PUBLISHED')`)
-        .get(acc.id, dateIst) as { c: number }
-    ).c;
+    const dayRow = await db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM social_publish_queue WHERE account_id = ? AND scheduled_date_ist = ? AND status IN ('SCHEDULED','UPLOADING','PUBLISHED')`,
+      acc.id,
+      dateIst
+    );
+    const dayQueued = Number(dayRow?.c || 0);
     if (dayQueued >= acc.dailyCap) {
       skippedReasons.push(`${acc.accountLabel}: daily cap reached (${dayQueued}/${acc.dailyCap}).`);
       continue;
@@ -2148,13 +2157,12 @@ export function queueDeckToMatchingAccounts(
 
     const files = JSON.parse(deck.file_paths_json || '[]') as string[];
     try {
-      db.prepare(
+      await db.run(
         `INSERT INTO social_publish_queue (
            job_id, account_id, brand_group_id, category_id, platform, content_type, zodiac_or_number, title, caption, hashtags,
            media_path, media_type, media_paths_json, format, language_scope, content_hash,
            approval_status, dry_run, scheduled_date_ist, scheduled_for_utc, idempotency_key, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`
-      ).run(
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`,
         deck.deck_key,
         acc.id,
         effectiveGroupId ?? acc.brandGroupId ?? null,
@@ -2178,15 +2186,14 @@ export function queueDeckToMatchingAccounts(
         idempotencyKey
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('UNIQUE constraint failed') || (err as { code?: string })?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      if (isUniqueConstraintError(err)) {
         skippedReasons.push(`${acc.accountLabel}: duplicate content already queued or published.`);
         continue;
       }
       throw err;
     }
     scheduledCount++;
-    logAutomationEvent(db, {
+    await logAutomationEvent(db, {
       level: 'info',
       category: 'queue_scheduled',
       accountId: acc.id,
@@ -2198,8 +2205,8 @@ export function queueDeckToMatchingAccounts(
   return { scheduledCount, skippedReasons };
 }
 
-export function queueVideoToMatchingAccounts(
-  db: Database.Database,
+export async function queueVideoToMatchingAccounts(
+  db: AppDb,
   params: {
     jobId: string;
     contentType: AccountContentType;
@@ -2217,9 +2224,9 @@ export function queueVideoToMatchingAccounts(
     categoryId?: number | null;
     seedVariant?: string;
   }
-): { scheduledCount: number; skippedReasons: string[] } {
-  const auto = getAutopilotConfig(db);
-  const profiles = listSocialProfiles(db);
+): Promise<{ scheduledCount: number; skippedReasons: string[] }> {
+  const auto = await getAutopilotConfig(db);
+  const profiles = await listSocialProfiles(db);
   const matchesVideoLanguage = (profileLang: AccountLanguageScope) =>
     params.language === 'common' || profileLang === 'common' || profileLang === params.language;
 
@@ -2276,25 +2283,25 @@ export function queueVideoToMatchingAccounts(
       dateIst,
     });
     const idempotencyKey = `${acc.id}:${copy.contentHash}:${dateIst}`;
-    const dup = db
-      .prepare(
-        `SELECT id FROM social_publish_queue
-         WHERE idempotency_key = ? OR (account_id = ? AND content_hash = ? AND status IN ('SCHEDULED','UPLOADING','PUBLISHED'))
-         LIMIT 1`
-      )
-      .get(idempotencyKey, acc.id, copy.contentHash);
+    const dup = await db.get<{ id: number }>(
+      `SELECT id FROM social_publish_queue
+       WHERE idempotency_key = ? OR (account_id = ? AND content_hash = ? AND status IN ('SCHEDULED','UPLOADING','PUBLISHED'))
+       LIMIT 1`,
+      idempotencyKey,
+      acc.id,
+      copy.contentHash
+    );
     if (dup) {
       skippedReasons.push(`${acc.accountLabel}: duplicate video already queued or published.`);
       continue;
     }
-    const dayQueued = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS c FROM social_publish_queue
-           WHERE account_id = ? AND scheduled_date_ist = ? AND status IN ('SCHEDULED','UPLOADING','PUBLISHED')`
-        )
-        .get(acc.id, dateIst) as { c: number }
-    ).c;
+    const dayRow = await db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM social_publish_queue
+       WHERE account_id = ? AND scheduled_date_ist = ? AND status IN ('SCHEDULED','UPLOADING','PUBLISHED')`,
+      acc.id,
+      dateIst
+    );
+    const dayQueued = Number(dayRow?.c || 0);
     if (dayQueued >= acc.dailyCap) {
       skippedReasons.push(`${acc.accountLabel}: daily cap reached (${dayQueued}/${acc.dailyCap}).`);
       continue;
@@ -2312,13 +2319,12 @@ export function queueVideoToMatchingAccounts(
     });
 
     try {
-      db.prepare(
+      await db.run(
         `INSERT INTO social_publish_queue (
            job_id, account_id, brand_group_id, category_id, platform, content_type, zodiac_or_number, title, caption, hashtags,
            media_path, media_type, media_paths_json, format, language_scope, content_hash,
            approval_status, dry_run, scheduled_date_ist, scheduled_for_utc, idempotency_key, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'video', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`
-      ).run(
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'video', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`,
         params.jobId,
         acc.id,
         params.brandGroupId ?? acc.brandGroupId ?? null,
@@ -2341,15 +2347,14 @@ export function queueVideoToMatchingAccounts(
         idempotencyKey
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('UNIQUE constraint failed') || (err as { code?: string })?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      if (isUniqueConstraintError(err)) {
         skippedReasons.push(`${acc.accountLabel}: duplicate video already queued or published.`);
         continue;
       }
       throw err;
     }
     scheduledCount++;
-    logAutomationEvent(db, {
+    await logAutomationEvent(db, {
       level: 'info',
       category: 'queue_scheduled',
       accountId: acc.id,
@@ -2362,7 +2367,7 @@ export function queueVideoToMatchingAccounts(
 }
 
 export async function processAutopilotQueue(
-  db: Database.Database,
+  db: AppDb,
   options?: { limit?: number; ignoreWindowForManualTest?: boolean }
 ): Promise<{
   processed: number;
@@ -2373,7 +2378,7 @@ export async function processAutopilotQueue(
   rescheduled: number;
   failed: number;
 }> {
-  const auto = getAutopilotConfig(db);
+  const auto = await getAutopilotConfig(db);
   if (auto.emergencyStop) {
     return { processed: 0, published: 0, dryRunSimulated: 0, skippedWindow: false, blockedEmergencyStop: true, rescheduled: 0, failed: 0 };
   }
@@ -2388,26 +2393,16 @@ export async function processAutopilotQueue(
   const leaseUntilIso = new Date(Date.now() + 5 * 60 * 1000).toISOString();
 
   // Recover any expired leases left by interrupted workers before picking up due rows
-  recoverStaleQueueLeases(db);
+  await recoverStaleQueueLeases(db);
 
   // Fetch all profiles & brand Auto-Post states ONCE (eliminates N+1 inside the queue loop)
-  const profileMap = new Map(listSocialProfiles(db).map((p) => [p.id, p]));
-  const brandRows = db
-    .prepare(`SELECT id, name, auto_post_enabled FROM brand_groups`)
-    .all() as Array<{ id: number; name: string; auto_post_enabled: number }>;
+  const profileMap = new Map((await listSocialProfiles(db)).map((p) => [p.id, p]));
+  const brandRows = await db.all<{ id: number; name: string; auto_post_enabled: number }>(
+    `SELECT id, name, auto_post_enabled FROM brand_groups`
+  );
   const brandAutoPostMap = new Map(brandRows.map((b) => [b.id, { name: b.name, autoPostEnabled: Boolean(b.auto_post_enabled) }]));
 
-  const dueRows = db
-    .prepare(
-      `SELECT * FROM social_publish_queue
-       WHERE status = 'SCHEDULED'
-         AND approval_status = 'approved'
-         AND scheduled_for_utc <= ?
-         AND (next_retry_at IS NULL OR next_retry_at <= ?)
-         AND (locked_until IS NULL OR locked_until < ?)
-       ORDER BY scheduled_for_utc ASC LIMIT ?`
-    )
-    .all(nowIso, nowIso, nowIso, options?.limit ?? 12) as Array<{
+  const dueRows = await db.all<{
     id: number;
     job_id: string;
     account_id: number | null;
@@ -2426,17 +2421,24 @@ export async function processAutopilotQueue(
     attempts: number;
     content_hash: string;
     scheduled_date_ist: string;
-  }>;
+  }>(
+    `SELECT * FROM social_publish_queue
+     WHERE status = 'SCHEDULED'
+       AND approval_status = 'approved'
+       AND scheduled_for_utc <= ?
+       AND (next_retry_at IS NULL OR next_retry_at <= ?)
+       AND (locked_until IS NULL OR locked_until < ?)
+     ORDER BY scheduled_for_utc ASC LIMIT ?`,
+    nowIso,
+    nowIso,
+    nowIso,
+    options?.limit ?? 12
+  );
 
   let published = 0;
   let dryRunSimulated = 0;
   let rescheduled = 0;
   let failed = 0;
-
-  const acquireLease = db.prepare(
-    `UPDATE social_publish_queue SET locked_by = ?, locked_until = ? WHERE id = ? AND status = 'SCHEDULED' AND (locked_until IS NULL OR locked_until < ?)`
-  );
-  const releaseLease = db.prepare(`UPDATE social_publish_queue SET locked_by = NULL, locked_until = NULL WHERE id = ?`);
 
   // Dispatch each account row through its isolated per-platform lane so one slow API never blocks other platforms
   await Promise.allSettled(
@@ -2447,7 +2449,8 @@ export async function processAutopilotQueue(
 
       const profile = profileMap.get(row.account_id);
       if (!profile) {
-        db.prepare(`UPDATE social_publish_queue SET status = 'SKIPPED_CAP', error_message = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`).run(
+        await db.run(
+          `UPDATE social_publish_queue SET status = 'SKIPPED_CAP', error_message = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`,
           'Account profile missing.',
           row.id
         );
@@ -2463,206 +2466,234 @@ export async function processAutopilotQueue(
         }
       }
 
-      const leased = acquireLease.run(workerId, leaseUntilIso, row.id, nowIso);
+      const leased = await db.run(
+        `UPDATE social_publish_queue SET locked_by = ?, locked_until = ? WHERE id = ? AND status = 'SCHEDULED' AND (locked_until IS NULL OR locked_until < ?)`,
+        workerId,
+        leaseUntilIso,
+        row.id,
+        nowIso
+      );
       if (leased.changes === 0) return;
 
       await workerPool.runInLane(row.platform, async () => {
+        const files = (() => {
+          try {
+            const arr = JSON.parse(row.media_paths_json || '[]') as string[];
+            return arr.length > 0 ? arr : row.media_path ? [row.media_path] : [];
+          } catch {
+            return row.media_path ? [row.media_path] : [];
+          }
+        })();
 
-    const files = (() => {
-      try {
-        const arr = JSON.parse(row.media_paths_json || '[]') as string[];
-        return arr.length > 0 ? arr : row.media_path ? [row.media_path] : [];
-      } catch {
-        return row.media_path ? [row.media_path] : [];
-      }
-    })();
+        const isDryRun = Boolean(row.dry_run || auto.dryRun);
+        const ytQuota =
+          profile.platform === 'youtube' ? await getYouTubeDailyQuotaStatus(db, profile.gcpProjectId) : null;
 
-    const isDryRun = Boolean(row.dry_run || auto.dryRun);
-    const ytQuota =
-      profile.platform === 'youtube' ? getYouTubeDailyQuotaStatus(db, profile.gcpProjectId) : null;
-
-    const engineAccount: EngineAccountProfile = {
-      id: profile.id,
-      platform: profile.platform,
-      accountLabel: profile.accountLabel,
-      handle: profile.handle,
-      languageScope: profile.languageScope,
-      contentTypes: profile.contentTypes,
-      allowedFormats: profile.allowedFormats,
-      configured: profile.configured,
-      dailyCap: profile.dailyCap,
-      minIntervalMinutes: profile.minIntervalMinutes,
-      windowStartIst: profile.windowStartIst,
-      windowEndIst: profile.windowEndIst,
-      jitterMinutes: profile.jitterMinutes,
-      isEnabled: profile.isEnabled,
-      isPausedByHealth: profile.isPausedByHealth,
-      policyPaused: profile.policyPaused,
-      consecutiveFailures: profile.consecutiveFailures,
-      tosComplianceAck: profile.tosComplianceAck,
-      tokenExpiresAt: profile.tokenExpiresAt,
-      gcpProjectId: profile.gcpProjectId,
-      warmupEnabled: profile.warmupEnabled,
-      warmupStartedAt: profile.warmupStartedAt,
-      createdAt: profile.createdAt ?? null,
-      accountNiche: profile.accountNiche,
-      watermarkLabel: profile.watermarkLabel,
-      restDays: profile.restDays,
-      hashtagPack: profile.hashtagPack,
-      ctaVariant: profile.ctaVariant,
-      rateLimitUsagePct: profile.rateLimitUsagePct,
-      postsLast24h: profile.postsLast24h,
-      lastPublishedAt: profile.lastPublishedAt,
-    };
-
-    const liveTransport: PublishTransport = {
-      mode: 'live',
-      async publish(ctx) {
-        const started = Date.now();
-        const res = await publishMediaToAccount(db, {
-          accountId: ctx.account.id,
-          jobId: ctx.jobId,
-          mediaType: ctx.mediaType,
-          title: ctx.title,
-          caption: ctx.caption,
-          hashtags: ctx.hashtags,
-          mediaPaths: ctx.mediaPaths,
-          format: ctx.format,
-          deckKey: ctx.jobId,
-        });
-        return {
-          remotePostId: res.remotePostId,
-          remoteUrl: res.remoteUrl,
-          apiEndpoint:
-            ctx.account.platform === 'youtube'
-              ? 'https://www.googleapis.com/upload/youtube/v3/videos'
-              : ctx.account.platform === 'twitter'
-                ? 'https://api.twitter.com/2/tweets'
-                : `https://graph.facebook.com/v21.0/${ctx.account.platform}`,
-          httpMethod: 'POST',
-          httpStatus: 200,
-          latencyMs: Date.now() - started,
+        const engineAccount: EngineAccountProfile = {
+          id: profile.id,
+          platform: profile.platform,
+          accountLabel: profile.accountLabel,
+          handle: profile.handle,
+          languageScope: profile.languageScope,
+          contentTypes: profile.contentTypes,
+          allowedFormats: profile.allowedFormats,
+          configured: profile.configured,
+          dailyCap: profile.dailyCap,
+          minIntervalMinutes: profile.minIntervalMinutes,
+          windowStartIst: profile.windowStartIst,
+          windowEndIst: profile.windowEndIst,
+          jitterMinutes: profile.jitterMinutes,
+          isEnabled: profile.isEnabled,
+          isPausedByHealth: profile.isPausedByHealth,
+          policyPaused: profile.policyPaused,
+          consecutiveFailures: profile.consecutiveFailures,
+          tosComplianceAck: profile.tosComplianceAck,
+          tokenExpiresAt: profile.tokenExpiresAt,
+          gcpProjectId: profile.gcpProjectId,
+          warmupEnabled: profile.warmupEnabled,
+          warmupStartedAt: profile.warmupStartedAt,
+          createdAt: profile.createdAt ?? null,
+          accountNiche: profile.accountNiche,
+          watermarkLabel: profile.watermarkLabel,
+          restDays: profile.restDays,
+          hashtagPack: profile.hashtagPack,
+          ctaVariant: profile.ctaVariant,
+          rateLimitUsagePct: profile.rateLimitUsagePct,
+          postsLast24h: profile.postsLast24h,
+          lastPublishedAt: profile.lastPublishedAt,
         };
-      },
-    };
 
-    if (!isDryRun) {
-      db.prepare(`UPDATE social_publish_queue SET status = 'UPLOADING', attempts = attempts + 1 WHERE id = ?`).run(row.id);
-    }
-
-    const outcome = await executePublishPipeline(
-      db,
-      {
-        queueId: row.id,
-        jobId: row.job_id,
-        dateIst: row.scheduled_date_ist || getNowIstParts(now).dateIst,
-        account: engineAccount,
-        mediaType: row.media_type,
-        contentType: row.content_type || 'panchang',
-        language: row.language_scope || 'hi',
-        format: row.format,
-        title: row.title,
-        caption: row.caption,
-        hashtags: row.hashtags,
-        mediaPaths: files,
-        contentHash: row.content_hash,
-        retryNumber: row.attempts,
-        ytQuotaRemaining: ytQuota?.remainingUploads,
-        ytQuotaSummary: ytQuota
-          ? `YouTube quota reached for GCP project "${ytQuota.gcpProjectId}" (${ytQuota.unitsUsed}/${ytQuota.dailyLimit} units).`
-          : undefined,
-      },
-      isDryRun ? createDryRunTransport() : liveTransport,
-      {
-        onMetaUsagePct(accountId, pct) {
-          db.prepare(`UPDATE social_account_profiles SET rate_limit_usage_pct = ?, updated_at = datetime('now') WHERE id = ?`).run(
-            Math.max(0, Math.min(100, Math.round(pct))),
-            accountId
-          );
-        },
-        onSuccessState(accountId) {
-          if (!isDryRun) {
-            db.prepare(`UPDATE social_account_profiles SET consecutive_failures = 0, last_error = NULL WHERE id = ?`).run(accountId);
-          }
-        },
-        onFailureState(accountId, failOutcome) {
-          const newFailCount = profile.consecutiveFailures + 1;
-          const shouldPause = failOutcome.shouldAutoPauseAccount || failOutcome.shouldPolicyLock || newFailCount >= 3;
-          db.prepare(
-            `UPDATE social_account_profiles SET consecutive_failures = ?, is_paused_by_health = ?, policy_paused = ?, last_error = ?, updated_at = datetime('now') WHERE id = ?`
-          ).run(
-            newFailCount,
-            shouldPause ? 1 : 0,
-            failOutcome.shouldPolicyLock ? 1 : profile.policyPaused ? 1 : 0,
-            failOutcome.errorMessage,
-            accountId
-          );
-          if (failOutcome.shouldPolicyLock) {
-            logAutomationEvent(db, {
-              level: 'error',
-              category: 'policy_lock',
-              accountId,
-              platform: profile.platform,
-              message: `POLICY LOCK activated on ${profile.accountLabel} — human review required before resuming.`,
-              details: { errorClass: failOutcome.errorClass, error: failOutcome.errorMessage },
+        const liveTransport: PublishTransport = {
+          mode: 'live',
+          async publish(ctx) {
+            const started = Date.now();
+            const res = await publishMediaToAccount(db, {
+              accountId: ctx.account.id,
+              jobId: ctx.jobId,
+              mediaType: ctx.mediaType,
+              title: ctx.title,
+              caption: ctx.caption,
+              hashtags: ctx.hashtags,
+              mediaPaths: ctx.mediaPaths,
+              format: ctx.format,
+              deckKey: ctx.jobId,
             });
-          } else if (shouldPause) {
-            logAutomationEvent(db, {
-              level: 'error',
-              category: 'circuit_breaker',
-              accountId,
-              platform: profile.platform,
-              message: `Auto-paused ${profile.accountLabel} after ${failOutcome.errorClass} (${newFailCount} failures).`,
-              details: { lastError: failOutcome.errorMessage },
-            });
-          }
-        },
-      }
-    );
+            return {
+              remotePostId: res.remotePostId,
+              remoteUrl: res.remoteUrl,
+              apiEndpoint:
+                ctx.account.platform === 'youtube'
+                  ? 'https://www.googleapis.com/upload/youtube/v3/videos'
+                  : ctx.account.platform === 'twitter'
+                    ? 'https://api.twitter.com/2/tweets'
+                    : `https://graph.facebook.com/v21.0/${ctx.account.platform}`,
+              httpMethod: 'POST',
+              httpStatus: 200,
+              latencyMs: Date.now() - started,
+            };
+          },
+        };
 
-    if (outcome.status === 'PUBLISHED') {
-      db.prepare(
-        `UPDATE social_publish_queue SET status = 'PUBLISHED', remote_post_id = ?, remote_url = ?, error_message = NULL, error_class = 'NONE', correlation_id = ?, published_at = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`
-      ).run(outcome.remotePostId, outcome.remoteUrl, outcome.correlationId, new Date().toISOString(), row.id);
-      logAutomationEvent(db, {
-        level: 'info',
-        category: 'publish_success',
-        accountId: profile.id,
-        platform: profile.platform,
-        message: `Published ${row.media_type} "${row.title}" to ${profile.accountLabel}.`,
-        details: { remotePostId: outcome.remotePostId, remoteUrl: outcome.remoteUrl, correlationId: outcome.correlationId },
-      });
-      published++;
-    } else if (outcome.status === 'SIMULATED_OK') {
-      db.prepare(
-        `UPDATE social_publish_queue SET status = 'PUBLISHED', dry_run = 1, remote_post_id = ?, remote_url = ?, error_message = 'DRY_RUN simulated — no external API call made.', error_class = 'NONE', correlation_id = ?, published_at = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`
-      ).run(outcome.remotePostId, outcome.remoteUrl, outcome.correlationId, new Date().toISOString(), row.id);
-      logAutomationEvent(db, {
-        level: 'info',
-        category: 'dry_run_publish',
-        accountId: profile.id,
-        platform: profile.platform,
-        message: `[DRY RUN] Simulated ${row.media_type} publish "${row.title}" to ${profile.accountLabel}.`,
-        details: { correlationId: outcome.correlationId },
-      });
-      dryRunSimulated++;
-    } else if (outcome.status === 'SKIPPED' || outcome.status === 'POLICY_STOPPED') {
-      db.prepare(
-        `UPDATE social_publish_queue SET status = 'SKIPPED_CAP', error_message = ?, error_class = ?, correlation_id = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`
-      ).run(outcome.errorMessage, outcome.errorClass, outcome.correlationId, row.id);
-      rescheduled++;
-    } else if (outcome.status === 'RETRYING' && outcome.nextRetryAt) {
-      db.prepare(
-        `UPDATE social_publish_queue SET status = 'SCHEDULED', next_retry_at = ?, error_message = ?, error_class = ?, correlation_id = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`
-      ).run(outcome.nextRetryAt, outcome.errorMessage, outcome.errorClass, outcome.correlationId, row.id);
-      rescheduled++;
-    } else {
-      db.prepare(
-        `UPDATE social_publish_queue SET status = 'FAILED', error_message = ?, error_class = ?, correlation_id = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`
-      ).run(outcome.errorMessage, outcome.errorClass, outcome.correlationId, row.id);
-      failed++;
-    }
-      releaseLease.run(row.id);
+        if (!isDryRun) {
+          await db.run(`UPDATE social_publish_queue SET status = 'UPLOADING', attempts = attempts + 1 WHERE id = ?`, row.id);
+        }
+
+        const outcome = await executePublishPipeline(
+          db,
+          {
+            queueId: row.id,
+            jobId: row.job_id,
+            dateIst: row.scheduled_date_ist || getNowIstParts(now).dateIst,
+            account: engineAccount,
+            mediaType: row.media_type,
+            contentType: row.content_type || 'panchang',
+            language: row.language_scope || 'hi',
+            format: row.format,
+            title: row.title,
+            caption: row.caption,
+            hashtags: row.hashtags,
+            mediaPaths: files,
+            contentHash: row.content_hash,
+            retryNumber: row.attempts,
+            ytQuotaRemaining: ytQuota?.remainingUploads,
+            ytQuotaSummary: ytQuota
+              ? `YouTube quota reached for GCP project "${ytQuota.gcpProjectId}" (${ytQuota.unitsUsed}/${ytQuota.dailyLimit} units).`
+              : undefined,
+          },
+          isDryRun ? createDryRunTransport() : liveTransport,
+          {
+            async onMetaUsagePct(accountId, pct) {
+              await db.run(
+                `UPDATE social_account_profiles SET rate_limit_usage_pct = ?, updated_at = datetime('now') WHERE id = ?`,
+                Math.max(0, Math.min(100, Math.round(pct))),
+                accountId
+              );
+            },
+            async onSuccessState(accountId) {
+              if (!isDryRun) {
+                await db.run(`UPDATE social_account_profiles SET consecutive_failures = 0, last_error = NULL WHERE id = ?`, accountId);
+              }
+            },
+            async onFailureState(accountId, failOutcome) {
+              const newFailCount = profile.consecutiveFailures + 1;
+              const shouldPause = failOutcome.shouldAutoPauseAccount || failOutcome.shouldPolicyLock || newFailCount >= 3;
+              await db.run(
+                `UPDATE social_account_profiles SET consecutive_failures = ?, is_paused_by_health = ?, policy_paused = ?, last_error = ?, updated_at = datetime('now') WHERE id = ?`,
+                newFailCount,
+                shouldPause ? 1 : 0,
+                failOutcome.shouldPolicyLock ? 1 : profile.policyPaused ? 1 : 0,
+                failOutcome.errorMessage,
+                accountId
+              );
+              if (failOutcome.shouldPolicyLock) {
+                await logAutomationEvent(db, {
+                  level: 'error',
+                  category: 'policy_lock',
+                  accountId,
+                  platform: profile.platform,
+                  message: `POLICY LOCK activated on ${profile.accountLabel} — human review required before resuming.`,
+                  details: { errorClass: failOutcome.errorClass, error: failOutcome.errorMessage },
+                });
+              } else if (shouldPause) {
+                await logAutomationEvent(db, {
+                  level: 'error',
+                  category: 'circuit_breaker',
+                  accountId,
+                  platform: profile.platform,
+                  message: `Auto-paused ${profile.accountLabel} after ${failOutcome.errorClass} (${newFailCount} failures).`,
+                  details: { lastError: failOutcome.errorMessage },
+                });
+              }
+            },
+          }
+        );
+
+        if (outcome.status === 'PUBLISHED') {
+          await db.run(
+            `UPDATE social_publish_queue SET status = 'PUBLISHED', remote_post_id = ?, remote_url = ?, error_message = NULL, error_class = 'NONE', correlation_id = ?, published_at = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`,
+            outcome.remotePostId,
+            outcome.remoteUrl,
+            outcome.correlationId,
+            new Date().toISOString(),
+            row.id
+          );
+          await logAutomationEvent(db, {
+            level: 'info',
+            category: 'publish_success',
+            accountId: profile.id,
+            platform: profile.platform,
+            message: `Published ${row.media_type} "${row.title}" to ${profile.accountLabel}.`,
+            details: { remotePostId: outcome.remotePostId, remoteUrl: outcome.remoteUrl, correlationId: outcome.correlationId },
+          });
+          published++;
+        } else if (outcome.status === 'SIMULATED_OK') {
+          await db.run(
+            `UPDATE social_publish_queue SET status = 'PUBLISHED', dry_run = 1, remote_post_id = ?, remote_url = ?, error_message = 'DRY_RUN simulated — no external API call made.', error_class = 'NONE', correlation_id = ?, published_at = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`,
+            outcome.remotePostId,
+            outcome.remoteUrl,
+            outcome.correlationId,
+            new Date().toISOString(),
+            row.id
+          );
+          await logAutomationEvent(db, {
+            level: 'info',
+            category: 'dry_run_publish',
+            accountId: profile.id,
+            platform: profile.platform,
+            message: `[DRY RUN] Simulated ${row.media_type} publish "${row.title}" to ${profile.accountLabel}.`,
+            details: { correlationId: outcome.correlationId },
+          });
+          dryRunSimulated++;
+        } else if (outcome.status === 'SKIPPED' || outcome.status === 'POLICY_STOPPED') {
+          await db.run(
+            `UPDATE social_publish_queue SET status = 'SKIPPED_CAP', error_message = ?, error_class = ?, correlation_id = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`,
+            outcome.errorMessage,
+            outcome.errorClass,
+            outcome.correlationId,
+            row.id
+          );
+          rescheduled++;
+        } else if (outcome.status === 'RETRYING' && outcome.nextRetryAt) {
+          await db.run(
+            `UPDATE social_publish_queue SET status = 'SCHEDULED', next_retry_at = ?, error_message = ?, error_class = ?, correlation_id = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`,
+            outcome.nextRetryAt,
+            outcome.errorMessage,
+            outcome.errorClass,
+            outcome.correlationId,
+            row.id
+          );
+          rescheduled++;
+        } else {
+          await db.run(
+            `UPDATE social_publish_queue SET status = 'FAILED', error_message = ?, error_class = ?, correlation_id = ?, locked_by = NULL, locked_until = NULL WHERE id = ?`,
+            outcome.errorMessage,
+            outcome.errorClass,
+            outcome.correlationId,
+            row.id
+          );
+          failed++;
+        }
+        await db.run(`UPDATE social_publish_queue SET locked_by = NULL, locked_until = NULL WHERE id = ?`, row.id);
       });
     })
   );
@@ -2679,10 +2710,10 @@ export async function processAutopilotQueue(
 }
 
 export async function runDailyAutopilotGeneration(
-  db: Database.Database,
+  db: AppDb,
   params?: { dateIst?: string; forceDryRun?: boolean; manualTrigger?: boolean; brandGroupId?: number }
 ): Promise<{ runKey: string; decksCreated: number; jobsQueued: number; videoJobsQueued?: number; brandGroupsProcessed?: number; skippedReason?: string }> {
-  const auto = getAutopilotConfig(db);
+  const auto = await getAutopilotConfig(db);
   const dateIst = params?.dateIst || getNowIstParts().dateIst;
   const runSuffix = params?.brandGroupId
     ? `group_${params.brandGroupId}_${crypto.randomBytes(2).toString('hex')}`
@@ -2695,15 +2726,24 @@ export async function runDailyAutopilotGeneration(
     return { runKey, decksCreated: 0, jobsQueued: 0, skippedReason: 'Emergency Stop is active.' };
   }
 
-  const existing = db.prepare(`SELECT status FROM automation_runs WHERE run_key = ?`).get(runKey) as { status: string } | undefined;
+  const existing = await db.get<{ status: string }>(`SELECT status FROM automation_runs WHERE run_key = ?`, runKey);
   if (existing && !params?.manualTrigger && !params?.brandGroupId) {
     return { runKey, decksCreated: 0, jobsQueued: 0, skippedReason: `Already ran for ${dateIst} (${existing.status}).` };
   }
 
-  db.prepare(
-    `INSERT OR REPLACE INTO automation_runs (run_key, run_type, date_ist, status, summary_json, started_at)
-     VALUES (?, 'daily_autopilot', ?, 'RUNNING', '{}', datetime('now'))`
-  ).run(runKey, dateIst);
+  await db.run(
+    `INSERT INTO automation_runs (run_key, run_type, date_ist, status, summary_json, started_at)
+     VALUES (?, 'daily_autopilot', ?, 'RUNNING', '{}', datetime('now'))
+     ON CONFLICT(run_key) DO UPDATE SET
+       run_type = excluded.run_type,
+       date_ist = excluded.date_ist,
+       status = 'RUNNING',
+       summary_json = '{}',
+       started_at = excluded.started_at,
+       completed_at = NULL`,
+    runKey,
+    dateIst
+  );
 
   try {
     let decksCreated = 0;
@@ -2711,9 +2751,10 @@ export async function runDailyAutopilotGeneration(
     let videoJobsQueued = 0;
     let brandGroupsProcessed = 0;
     const usedTemplateIdsToday = new Set<string>();
-    const prevRunRow = db
-      .prepare(`SELECT summary_json FROM automation_runs WHERE run_type = 'daily_autopilot' AND date_ist < ? ORDER BY date_ist DESC LIMIT 1`)
-      .get(dateIst) as { summary_json: string } | undefined;
+    const prevRunRow = await db.get<{ summary_json: string }>(
+      `SELECT summary_json FROM automation_runs WHERE run_type = 'daily_autopilot' AND date_ist < ? ORDER BY date_ist DESC LIMIT 1`,
+      dateIst
+    );
     const previousDayLastTemplateId = (() => {
       try {
         if (!prevRunRow?.summary_json) return null;
@@ -2728,9 +2769,7 @@ export async function runDailyAutopilotGeneration(
     const { DEFAULT_VIDEO_DESIGN_PREFERENCES, resolveDefaultTemplateForFormat } = await import(
       '../../shared/videoDesignSystem'
     );
-    const designRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'videoDesign'`).get() as
-      | { value: string }
-      | undefined;
+    const designRow = await db.get<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'videoDesign'`);
     const parsedDesign = (() => {
       try {
         return designRow ? (JSON.parse(designRow.value) as Record<string, unknown>) : {};
@@ -2739,9 +2778,7 @@ export async function runDailyAutopilotGeneration(
       }
     })();
     const videoDesign = { ...DEFAULT_VIDEO_DESIGN_PREFERENCES, ...parsedDesign };
-    const voiceRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'voice'`).get() as
-      | { value: string }
-      | undefined;
+    const voiceRow = await db.get<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'voice'`);
     const voiceCfg = (() => {
       try {
         return voiceRow ? (JSON.parse(voiceRow.value) as { provider?: string }) : {};
@@ -2749,9 +2786,7 @@ export async function runDailyAutopilotGeneration(
         return {};
       }
     })();
-    const videoRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'video'`).get() as
-      | { value: string }
-      | undefined;
+    const videoRow = await db.get<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'video'`);
     const videoCfg = (() => {
       try {
         return videoRow ? (JSON.parse(videoRow.value) as { defaultFormat?: string }) : {};
@@ -2765,25 +2800,23 @@ export async function runDailyAutopilotGeneration(
         : 'vertical'
     ) as 'vertical' | 'landscape' | 'square';
 
-    const allGroups = listBrandGroups(db);
+    const allGroups = await listBrandGroups(db);
     const targetGroups = params?.brandGroupId
       ? allGroups.filter((g) => g.id === params.brandGroupId)
       : allGroups.filter((g) => g.autoGenerateEnabled);
 
     // 1. Brand Set mode: each Brand gets its own strictly isolated Studio pool (designs + hooks + identity)
     if (targetGroups.length > 0) {
-      const todayVideoManifests = db
-        .prepare(
-          `SELECT input_manifest FROM render_jobs
-           WHERE job_type = 'daily_auto_video' AND status != 'CANCELLED'`
-        )
-        .all() as Array<{ input_manifest: string }>;
+      const todayVideoManifests = await db.all<{ input_manifest: string }>(
+        `SELECT input_manifest FROM render_jobs
+         WHERE job_type = 'daily_auto_video' AND status != 'CANCELLED'`
+      );
 
       for (const group of targetGroups) {
-        const readiness = getBrandReadinessSummary(db, group.id);
+        const readiness = await getBrandReadinessSummary(db, group.id);
         if (!readiness.readiness.ready) {
           const reason = readiness.readiness.errors[0] || `Brand "${group.name}" is missing required designs or hooks.`;
-          logAutomationEvent(db, {
+          await logAutomationEvent(db, {
             level: 'warn',
             category: 'brand_studio_incomplete',
             message: reason,
@@ -2795,9 +2828,11 @@ export async function runDailyAutopilotGeneration(
             },
           });
           if (params?.brandGroupId) {
-            db.prepare(
-              `UPDATE automation_runs SET status = 'SKIPPED', summary_json = ?, completed_at = datetime('now') WHERE run_key = ?`
-            ).run(JSON.stringify({ brandGroupId: group.id, skippedReason: reason }), runKey);
+            await db.run(
+              `UPDATE automation_runs SET status = 'SKIPPED', summary_json = ?, completed_at = datetime('now') WHERE run_key = ?`,
+              JSON.stringify({ brandGroupId: group.id, skippedReason: reason }),
+              runKey
+            );
             return {
               runKey,
               decksCreated: 0,
@@ -2821,14 +2856,16 @@ export async function runDailyAutopilotGeneration(
 
         const effectiveTypes: AccountContentType[] =
           group.contentTypes.length > 0 ? group.contentTypes : ['panchang', 'rashifal', 'numerology', 'knowledge'];
-        const allowedTemplateIds = getAllowedTemplateIdsForBrand(db, group.id);
-        const brandIdentity = getBrandIdentityForGroup(db, group.id);
+        const allowedTemplateIds = await getAllowedTemplateIdsForBrand(db, group.id);
+        const brandIdentity = await getBrandIdentityForGroup(db, group.id);
 
         // Per-brand isolated rotation memory (never shared across Brand A / Brand B)
         const usedIdsForBrand = new Set<string>();
-        const todayCarouselRows = db
-          .prepare(`SELECT template_theme FROM image_carousels WHERE brand_group_id = ? AND date = ?`)
-          .all(group.id, dateIst) as Array<{ template_theme: string }>;
+        const todayCarouselRows = await db.all<{ template_theme: string }>(
+          `SELECT template_theme FROM image_carousels WHERE brand_group_id = ? AND date = ?`,
+          group.id,
+          dateIst
+        );
         for (const cr of todayCarouselRows) {
           if (cr.template_theme) usedIdsForBrand.add(cr.template_theme);
         }
@@ -2843,9 +2880,11 @@ export async function runDailyAutopilotGeneration(
           }
         }
 
-        const prevCarousel = db
-          .prepare(`SELECT template_theme FROM image_carousels WHERE brand_group_id = ? AND date < ? ORDER BY id DESC LIMIT 1`)
-          .get(group.id, dateIst) as { template_theme: string } | undefined;
+        const prevCarousel = await db.get<{ template_theme: string }>(
+          `SELECT template_theme FROM image_carousels WHERE brand_group_id = ? AND date < ? ORDER BY id DESC LIMIT 1`,
+          group.id,
+          dateIst
+        );
         let prevBrandLastTemplateId: string | null = prevCarousel?.template_theme || null;
         if (!prevBrandLastTemplateId) {
           for (let i = todayVideoManifests.length - 1; i >= 0; i--) {
@@ -2899,7 +2938,7 @@ export async function runDailyAutopilotGeneration(
 
           if (groupAccountIds.length > 0) {
             for (const deck of decks) {
-              const res = queueDeckToMatchingAccounts(db, {
+              const res = await queueDeckToMatchingAccounts(db, {
                 deckId: deck.id,
                 accountIds: groupAccountIds,
                 brandGroupId: group.id,
@@ -2916,7 +2955,7 @@ export async function runDailyAutopilotGeneration(
           const hasGroupVideoAcc = activeGroupAccounts.some((a) => a.allowedFormats.includes('video'));
           if (hasGroupVideoAcc || params?.manualTrigger) {
             for (const lang of langs) {
-              const batch = startDailyVideoBatch(db, {
+              const batch = await startDailyVideoBatch(db, {
                 date: dateIst,
                 language: lang,
                 format: group.videoFormat,
@@ -2981,7 +3020,7 @@ export async function runDailyAutopilotGeneration(
         decksCreated = decks.length;
 
         for (const deck of decks) {
-          const res = queueDeckToMatchingAccounts(db, {
+          const res = await queueDeckToMatchingAccounts(db, {
             deckId: deck.id,
             dateIst,
             dryRun: params?.forceDryRun ?? auto.dryRun,
@@ -2991,7 +3030,7 @@ export async function runDailyAutopilotGeneration(
       }
 
       if (auto.autoGenerateVideos) {
-        const hasVideoProfiles = listSocialProfiles(db).some(
+        const hasVideoProfiles = (await listSocialProfiles(db)).some(
           (p) => p.isEnabled && !p.isPausedByHealth && p.allowedFormats.includes('video')
         );
         if (hasVideoProfiles || params?.manualTrigger) {
@@ -3005,7 +3044,7 @@ export async function runDailyAutopilotGeneration(
           const targetTemplateId = resolveDefaultTemplateForFormat(videoDesign, defaultTargetFormat);
 
           for (const lang of videoLangs) {
-            const batch = startDailyVideoBatch(db, {
+            const batch = await startDailyVideoBatch(db, {
               date: dateIst,
               language: lang,
               format: defaultTargetFormat,
@@ -3042,9 +3081,8 @@ export async function runDailyAutopilotGeneration(
     const usedList = Array.from(usedTemplateIdsToday);
     const lastTemplateId = usedList.length > 0 ? usedList[usedList.length - 1] : null;
     const finalStatus = (params?.forceDryRun ?? auto.dryRun) ? 'DRY_RUN' : 'COMPLETED';
-    db.prepare(
-      `UPDATE automation_runs SET status = ?, summary_json = ?, completed_at = datetime('now') WHERE run_key = ?`
-    ).run(
+    await db.run(
+      `UPDATE automation_runs SET status = ?, summary_json = ?, completed_at = datetime('now') WHERE run_key = ?`,
       finalStatus,
       JSON.stringify({
         brandGroupsProcessed,
@@ -3059,7 +3097,7 @@ export async function runDailyAutopilotGeneration(
       runKey
     );
 
-    logAutomationEvent(db, {
+    await logAutomationEvent(db, {
       level: 'info',
       category: 'daily_autopilot',
       message: `Daily auto-pilot ${finalStatus} for ${dateIst}: ${brandGroupsProcessed > 0 ? `${brandGroupsProcessed} Brand Set(s), ` : ''}${decksCreated} carousel/image decks created, ${jobsQueued} social slots scheduled, ${videoJobsQueued} videos queued (${usedList.length} unique templates rotated).`,
@@ -3074,18 +3112,19 @@ export async function runDailyAutopilotGeneration(
     return { runKey, decksCreated, jobsQueued, videoJobsQueued, brandGroupsProcessed };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    db.prepare(`UPDATE automation_runs SET status = 'FAILED', summary_json = ?, completed_at = datetime('now') WHERE run_key = ?`).run(
+    await db.run(
+      `UPDATE automation_runs SET status = 'FAILED', summary_json = ?, completed_at = datetime('now') WHERE run_key = ?`,
       JSON.stringify({ error: msg }),
       runKey
     );
-    logAutomationEvent(db, { level: 'error', category: 'daily_autopilot', message: `Daily auto-pilot failed: ${msg}` });
+    await logAutomationEvent(db, { level: 'error', category: 'daily_autopilot', message: `Daily auto-pilot failed: ${msg}` });
     throw err;
   }
 }
 
 // Helper for Video Studio / auto-pilot to route a single Rashifal/Panchang image card too
 export async function generateSingleSignImage(
-  db: Database.Database,
+  db: AppDb,
   params: { date: string; locationId?: string; signSlug: string; language: AccountLanguageScope; format?: '4:5' | '1:1' | '16:9' }
 ) {
   return generateCarouselOrImageDeck(db, {
@@ -3099,26 +3138,24 @@ export async function generateSingleSignImage(
   });
 }
 
-export function listAutomationLogs(db: Database.Database, limit = 100) {
-  return db.prepare(`SELECT * FROM automation_logs ORDER BY id DESC LIMIT ?`).all(limit);
+export async function listAutomationLogs(db: AppDb, limit = 100) {
+  return db.all(`SELECT * FROM automation_logs ORDER BY id DESC LIMIT ?`, limit);
 }
 
-export function listAutomationRuns(db: Database.Database, limit = 30) {
-  return db.prepare(`SELECT * FROM automation_runs ORDER BY id DESC LIMIT ?`).all(limit);
+export async function listAutomationRuns(db: AppDb, limit = 30) {
+  return db.all(`SELECT * FROM automation_runs ORDER BY id DESC LIMIT ?`, limit);
 }
 
-export function getPublishingCalendarOverview(db: Database.Database) {
-  const queueItems = db
-    .prepare(
-      `SELECT q.id, q.job_id, q.account_id, p.account_label, p.language_scope, q.platform,
-              q.media_type, q.content_type, q.title, q.status, q.approval_status, q.dry_run,
-              q.scheduled_date_ist, q.scheduled_for_utc, q.published_at, q.remote_url, q.error_message
-       FROM social_publish_queue q
-       LEFT JOIN social_account_profiles p ON p.id = q.account_id
-       ORDER BY q.scheduled_for_utc DESC
-       LIMIT 120`
-    )
-    .all() as Array<{ scheduled_for_utc: string } & Record<string, unknown>>;
+export async function getPublishingCalendarOverview(db: AppDb) {
+  const queueItems = await db.all<{ scheduled_for_utc: string } & Record<string, unknown>>(
+    `SELECT q.id, q.job_id, q.account_id, p.account_label, p.language_scope, q.platform,
+            q.media_type, q.content_type, q.title, q.status, q.approval_status, q.dry_run,
+            q.scheduled_date_ist, q.scheduled_for_utc, q.published_at, q.remote_url, q.error_message
+     FROM social_publish_queue q
+     LEFT JOIN social_account_profiles p ON p.id = q.account_id
+     ORDER BY q.scheduled_for_utc DESC
+     LIMIT 120`
+  );
 
   return queueItems.map((item) => {
     const dt = new Date(item.scheduled_for_utc);

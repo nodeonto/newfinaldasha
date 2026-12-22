@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import JSZip from 'jszip';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 import { CaptionEngineTypes } from './export_types';
 
@@ -15,7 +15,7 @@ function csvEscape(val: string | number | boolean): string {
 }
 
 export async function buildDailyExportZip(
-  db: Database.Database,
+  db: AppDb,
   params: { date: string; locationId: string }
 ): Promise<{ zipPath: string; fileName: string; includedFiles: string[]; sizeBytes: number }> {
   fs.mkdirSync(config.exportsDir, { recursive: true });
@@ -23,13 +23,13 @@ export async function buildDailyExportZip(
   const includedFiles: string[] = [];
 
   // 1. Panchang Astronomy JSON
-  const astroRow = db
-    .prepare(
-      `SELECT * FROM daily_astronomy
-       WHERE date = ? AND location_id = ?
-       ORDER BY created_at DESC LIMIT 1`
-    )
-    .get(params.date, params.locationId) as Record<string, unknown> | undefined;
+  const astroRow = await db.get<Record<string, unknown>>(
+    `SELECT * FROM daily_astronomy
+     WHERE date = ? AND location_id = ?
+     ORDER BY created_at DESC LIMIT 1`,
+    params.date,
+    params.locationId
+  );
 
   if (astroRow) {
     const pJson = JSON.stringify(JSON.parse(String(astroRow.astronomy_data)), null, 2);
@@ -38,13 +38,7 @@ export async function buildDailyExportZip(
   }
 
   // 2. Daily Content (Scripts, Subtitles, Articles, Platform Captions)
-  const contents = db
-    .prepare(
-      `SELECT * FROM daily_content
-       WHERE date = ? AND location_id = ?
-       ORDER BY content_type, zodiac_or_number, language`
-    )
-    .all(params.date, params.locationId) as Array<{
+  const contents = await db.all<{
     id: number;
     content_type: string;
     zodiac_or_number: string;
@@ -57,7 +51,13 @@ export async function buildDailyExportZip(
     ruleset_version: string;
     generation_manifest: string;
     approval_status: string;
-  }>;
+  }>(
+    `SELECT * FROM daily_content
+     WHERE date = ? AND location_id = ?
+     ORDER BY content_type, zodiac_or_number, language`,
+    params.date,
+    params.locationId
+  );
 
   const platformRows: Record<string, string[]> = {
     instagram: ['Date,ContentType,ZodiacOrNumber,Platform,Caption,Hashtags,VideoFilename,SuggestedPublishingTime,ApprovalStatus'],
@@ -118,20 +118,18 @@ export async function buildDailyExportZip(
   }
 
   // 3. Actually generated & validated MP4 videos from render_jobs
-  const completedVideos = db
-    .prepare(
-      `SELECT * FROM render_jobs
-       WHERE status = 'COMPLETED' AND output_path IS NOT NULL
-       ORDER BY completed_at DESC LIMIT 30`
-    )
-    .all() as Array<{
+  const completedVideos = await db.all<{
     job_id: string;
     format: string;
     theme: string;
     input_manifest: string;
     output_path: string;
     validation_report: string;
-  }>;
+  }>(
+    `SELECT * FROM render_jobs
+     WHERE status = 'COMPLETED' AND output_path IS NOT NULL
+     ORDER BY completed_at DESC LIMIT 30`
+  );
 
   for (const job of completedVideos) {
     if (job.output_path && fs.existsSync(job.output_path)) {
@@ -150,11 +148,9 @@ export async function buildDailyExportZip(
   }
 
   // 4. Actually generated PNG creatives
-  const creatives = db
-    .prepare(
-      `SELECT * FROM media_assets WHERE asset_type = 'creative_png' ORDER BY created_at DESC LIMIT 30`
-    )
-    .all() as Array<{ file_path: string; metadata: string }>;
+  const creatives = await db.all<{ file_path: string; metadata: string }>(
+    `SELECT * FROM media_assets WHERE asset_type = 'creative_png' ORDER BY created_at DESC LIMIT 30`
+  );
   for (const c of creatives) {
     if (fs.existsSync(c.file_path)) {
       const meta = JSON.parse(c.metadata || '{}');
@@ -185,10 +181,9 @@ export async function buildDailyExportZip(
   fs.writeFileSync(zipPath, buffer);
 
   const hash = crypto.createHash('sha256').update(buffer).digest('hex');
-  db.prepare(
+  await db.run(
     `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, ?, ?, ?)`,
     'export_zip',
     fileName,
     zipPath,

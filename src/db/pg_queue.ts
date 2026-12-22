@@ -154,13 +154,20 @@ export async function recoverExpiredPgLeases(poolOverride?: Pool): Promise<{
 }> {
   const pool = poolOverride ?? getPgPool();
   try {
-    const pub = await pool.query(
+    const pubUploading = await pool.query(
       `UPDATE social_publish_queue
        SET locked_by = NULL,
            locked_until = NULL,
-           status = CASE WHEN status = 'UPLOADING' AND attempts < 3 THEN 'SCHEDULED' WHEN status = 'UPLOADING' THEN 'FAILED' ELSE status END,
-           error_message = CASE WHEN status = 'UPLOADING' THEN 'Recovered after worker lease expired.' ELSE error_message END
-       WHERE locked_until IS NOT NULL AND locked_until < NOW()`
+           status = 'FAILED',
+           error_class = 'DUPLICATE_RISK',
+           error_message = 'Upload worker lease expired mid-upload — marked FAILED to prevent duplicate posting. Verify on the platform before retrying.'
+       WHERE status = 'UPLOADING' AND locked_until IS NOT NULL AND locked_until < NOW()`
+    );
+    const pubScheduled = await pool.query(
+      `UPDATE social_publish_queue
+       SET locked_by = NULL,
+           locked_until = NULL
+       WHERE status != 'UPLOADING' AND locked_until IS NOT NULL AND locked_until < NOW()`
     );
     const ren = await pool.query(
       `UPDATE render_jobs
@@ -172,7 +179,7 @@ export async function recoverExpiredPgLeases(poolOverride?: Pool): Promise<{
        WHERE status = 'RUNNING' AND locked_until IS NOT NULL AND locked_until < NOW()`
     );
     return {
-      publishRecovered: pub.rowCount ?? 0,
+      publishRecovered: (pubUploading.rowCount ?? 0) + (pubScheduled.rowCount ?? 0),
       renderRecovered: ren.rowCount ?? 0,
     };
   } catch (err) {
@@ -205,3 +212,160 @@ export async function releasePublishLeasePg(queueId: number, poolOverride?: Pool
     [queueId]
   );
 }
+
+export async function markPublishJobPublishedPg(params: {
+  queueId: number;
+  remotePostId?: string | null;
+  remoteUrl?: string | null;
+  pool?: Pool;
+}): Promise<void> {
+  const pool = params.pool ?? getPgPool();
+  await pool.query(
+    `UPDATE social_publish_queue
+     SET status = 'PUBLISHED',
+         published_at = NOW(),
+         remote_post_id = $2,
+         remote_url = $3,
+         locked_by = NULL,
+         locked_until = NULL,
+         error_class = 'NONE',
+         error_message = NULL
+     WHERE id = $1`,
+    [params.queueId, params.remotePostId ?? null, params.remoteUrl ?? null]
+  );
+}
+
+export async function markPublishJobFailedPg(params: {
+  queueId: number;
+  errorClass: string;
+  errorMessage: string;
+  pool?: Pool;
+}): Promise<void> {
+  const pool = params.pool ?? getPgPool();
+  await pool.query(
+    `UPDATE social_publish_queue
+     SET status = 'FAILED',
+         error_class = $2,
+         error_message = $3,
+         locked_by = NULL,
+         locked_until = NULL
+     WHERE id = $1`,
+    [params.queueId, params.errorClass, params.errorMessage.slice(0, 1000)]
+  );
+}
+
+export async function reschedulePublishJobPg(params: {
+  queueId: number;
+  delaySeconds: number;
+  errorClass: string;
+  errorMessage: string;
+  pool?: Pool;
+}): Promise<void> {
+  const pool = params.pool ?? getPgPool();
+  const safeDelay = Math.max(60, Math.min(86400, Math.round(params.delaySeconds)));
+  await pool.query(
+    `UPDATE social_publish_queue
+     SET status = 'SCHEDULED',
+         error_class = $2,
+         error_message = $3,
+         next_retry_at = NOW() + make_interval(secs => $4),
+         locked_by = NULL,
+         locked_until = NULL
+     WHERE id = $1 AND status != 'PUBLISHED'`,
+    [params.queueId, params.errorClass, params.errorMessage.slice(0, 1000), safeDelay]
+  );
+}
+
+export async function recordPublishAttemptPg(params: {
+  correlationId: string;
+  mode: 'live' | 'dry_run' | 'simulation';
+  queueId: number;
+  jobId: string;
+  accountId: number | null;
+  platform: QueuePlatform;
+  mediaType?: string;
+  contentType?: string;
+  language?: string;
+  contentHash?: string;
+  title?: string;
+  status: 'RUNNING' | 'PUBLISHED' | 'SIMULATED_OK' | 'SKIPPED' | 'RETRYING' | 'FAILED' | 'POLICY_STOPPED';
+  retryNumber: number;
+  errorClass?: string;
+  errorMessage?: string | null;
+  remotePostId?: string | null;
+  remoteUrl?: string | null;
+  pool?: Pool;
+}): Promise<void> {
+  const pool = params.pool ?? getPgPool();
+  await pool.query(
+    `INSERT INTO publish_attempts (
+       correlation_id, mode, queue_id, job_id, account_id, platform,
+       media_type, content_type, language, content_hash, title,
+       status, retry_number, error_class, error_message, remote_post_id, remote_url,
+       created_at, completed_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW(), NOW())`,
+    [
+      params.correlationId,
+      params.mode,
+      params.queueId,
+      params.jobId,
+      params.accountId,
+      params.platform,
+      params.mediaType || 'video',
+      params.contentType || 'panchang',
+      params.language || 'hi',
+      params.contentHash || '',
+      params.title || '',
+      params.status,
+      params.retryNumber,
+      params.errorClass || 'NONE',
+      params.errorMessage ? params.errorMessage.slice(0, 1000) : null,
+      params.remotePostId ?? null,
+      params.remoteUrl ?? null,
+    ]
+  );
+}
+
+export async function markRenderJobCompletedPg(params: {
+  renderJobId: number;
+  outputPath: string;
+  validationReport?: Record<string, unknown> | null;
+  pool?: Pool;
+}): Promise<void> {
+  const pool = params.pool ?? getPgPool();
+  await pool.query(
+    `UPDATE render_jobs
+     SET status = 'COMPLETED',
+         progress = 100,
+         output_path = $2,
+         validation_report = COALESCE($3::jsonb, validation_report),
+         locked_by = NULL,
+         locked_until = NULL,
+         error_message = NULL,
+         completed_at = NOW()
+     WHERE id = $1`,
+    [params.renderJobId, params.outputPath, params.validationReport ? JSON.stringify(params.validationReport) : null]
+  );
+}
+
+export async function markRenderJobFailedPg(params: {
+  renderJobId: number;
+  errorMessage: string;
+  retryable?: boolean;
+  pool?: Pool;
+}): Promise<void> {
+  const pool = params.pool ?? getPgPool();
+  await pool.query(
+    `UPDATE render_jobs
+     SET status = CASE WHEN $3 AND retry_count < 2 THEN 'RETRYING' ELSE 'FAILED' END,
+         retry_count = retry_count + 1,
+         next_retry_at = CASE WHEN $3 AND retry_count < 2 THEN NOW() + interval '120 seconds' ELSE NULL END,
+         locked_by = NULL,
+         locked_until = NULL,
+         error_message = $2,
+         completed_at = CASE WHEN $3 AND retry_count < 2 THEN NULL ELSE NOW() END
+     WHERE id = $1`,
+    [params.renderJobId, params.errorMessage.slice(0, 1000), Boolean(params.retryable)]
+  );
+}
+

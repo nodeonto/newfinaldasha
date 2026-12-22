@@ -1,4 +1,5 @@
-import type Database from 'better-sqlite3';
+import { createSqliteAppDb, type AppDb } from '../db/app_db';
+import { getDb } from '../db/database';
 import { config } from '../config';
 import { isPostgresConfigured } from '../../db/index.ts';
 import {
@@ -74,27 +75,35 @@ export interface SystemDiagnosticsReport {
   secrets: SecretHealthItem[];
 }
 
-function safeTableCount(db: Database.Database, table: string): number {
+async function safeTableCount(db: AppDb, table: string): Promise<number> {
   try {
-    const row = db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number } | undefined;
+    const row = await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM ${table}`);
     return Number(row?.c ?? 0);
   } catch {
     return 0;
   }
 }
 
-function checkSqlite(db: Database.Database): DbDiagnosticSqlite {
+async function checkSqlite(db: AppDb): Promise<DbDiagnosticSqlite> {
   const started = Date.now();
   try {
-    db.prepare('SELECT 1').get();
-    const journalRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
-    const tableRow = db
-      .prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-      .get() as { c: number };
-    const indexes = db.prepare('PRAGMA index_list(social_publish_queue)').all() as Array<{ name: string; unique: number }>;
+    await db.get('SELECT 1 AS ok');
+    const journalRow = await db.get<{ journal_mode?: string }>('PRAGMA journal_mode');
+    const tableRow = await db.get<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    );
+    const indexes = await db.all<{ name: string; unique: number }>('PRAGMA index_list(social_publish_queue)');
     const idempotencyUniqueIndexPresent = indexes.some(
       (i) => i.name === 'idx_social_queue_idempotency_unique' && i.unique === 1
     );
+    const [users, brandGroups, socialAccounts, socialProfiles, publishQueue, renderJobs] = await Promise.all([
+      safeTableCount(db, 'users'),
+      safeTableCount(db, 'brand_groups'),
+      safeTableCount(db, 'social_accounts'),
+      safeTableCount(db, 'social_account_profiles'),
+      safeTableCount(db, 'social_publish_queue'),
+      safeTableCount(db, 'render_jobs'),
+    ]);
     return {
       ok: true,
       latencyMs: Date.now() - started,
@@ -102,12 +111,12 @@ function checkSqlite(db: Database.Database): DbDiagnosticSqlite {
       tableCount: Number(tableRow?.c ?? 0),
       idempotencyUniqueIndexPresent,
       counts: {
-        users: safeTableCount(db, 'users'),
-        brandGroups: safeTableCount(db, 'brand_groups'),
-        socialAccounts: safeTableCount(db, 'social_accounts'),
-        socialProfiles: safeTableCount(db, 'social_account_profiles'),
-        publishQueue: safeTableCount(db, 'social_publish_queue'),
-        renderJobs: safeTableCount(db, 'render_jobs'),
+        users,
+        brandGroups,
+        socialAccounts,
+        socialProfiles,
+        publishQueue,
+        renderJobs,
       },
     };
   } catch (err) {
@@ -209,13 +218,17 @@ function buildSecretChecks(): SecretHealthItem[] {
 }
 
 export async function runSystemDiagnostics(
-  db: Database.Database,
+  db: AppDb,
   options?: { live?: boolean }
 ): Promise<SystemDiagnosticsReport> {
   const live = Boolean(options?.live);
-  const sqlite = checkSqlite(db);
-  const preference = getDatabaseBackendPreference(db);
-  const [postgres, mithiHealth] = await Promise.all([probePostgresConnection(), probeMithiHealth(live)]);
+  const sqliteBootstrap = createSqliteAppDb(getDb());
+  const [sqlite, preference, postgres, mithiHealth] = await Promise.all([
+    checkSqlite(sqliteBootstrap),
+    getDatabaseBackendPreference(sqliteBootstrap),
+    probePostgresConnection(),
+    probeMithiHealth(live),
+  ]);
   const effective = resolveEffectiveDatabaseStatus(preference, postgres);
 
   const tokens: TokenCheckItem[] = [];
@@ -243,7 +256,7 @@ export async function runSystemDiagnostics(
   });
 
   // 2. Legacy single-platform accounts
-  const socialAccounts = listPublicSocialAccounts(db);
+  const socialAccounts = await listPublicSocialAccounts(db);
   for (const acc of socialAccounts) {
     let valid: boolean | null = acc.configured ? (acc.lastError ? false : true) : null;
     let statusText = !acc.configured
@@ -277,7 +290,7 @@ export async function runSystemDiagnostics(
   }
 
   // 3. Multi-account profiles
-  const profiles = listSocialProfiles(db);
+  const profiles = await listSocialProfiles(db);
   for (const prof of profiles) {
     const expired =
       prof.tokenExpiresAt && !Number.isNaN(new Date(prof.tokenExpiresAt).getTime())

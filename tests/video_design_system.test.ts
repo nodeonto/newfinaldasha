@@ -29,11 +29,12 @@ before(async () => {
   process.env.JWT_REFRESH_SECRET = 'unit_test_vds_refresh_secret_dashamarg_2026';
 
   const { ensureStorageDirectories } = await import('../src/server/config');
-  const { getDb } = await import('../src/server/db/database');
+  const { ensureAllBrandsAndExpansionSeeded, getAppDb, getDb } = await import('../src/server/db/database');
   const { createApiRouter } = await import('../src/server/api/routes');
 
   ensureStorageDirectories();
   getDb();
+  await ensureAllBrandsAndExpansionSeeded(getAppDb());
 
   const app = express();
   app.use(express.json());
@@ -71,12 +72,12 @@ after(async () => {
 });
 
 test('Video Design catalog exposes only Vedic Broadcast Reel and preserves audio & watermark settings', async () => {
-  const { getDb } = await import('../src/server/db/database');
+  const { getAppDb } = await import('../src/server/db/database');
   const { getAppSetting } = await import('../src/server/services/factory_service');
 
-  const db = getDb();
-  const initialVoice = getAppSetting<Record<string, unknown>>(db, 'voice', {});
-  const initialBrand = getAppSetting<Record<string, unknown>>(db, 'brand', {});
+  const db = getAppDb();
+  const initialVoice = await getAppSetting<Record<string, unknown>>(db, 'voice', {});
+  const initialBrand = await getAppSetting<Record<string, unknown>>(db, 'brand', {});
 
   const catRes = await fetch(`${baseUrl}/api/v1/video-design/catalog`, {
     headers: { Cookie: cookieHeader },
@@ -119,7 +120,7 @@ test('Video Design catalog exposes only Vedic Broadcast Reel and preserves audio
   assert.equal(resolveVideoTemplate('vishnu_vaikuntha_pearl').deityKey, 'vishnu');
 
   // Verify initial DB video settings align with Vedic Broadcast Reel + Cinematic
-  const initialVideoSetting = getAppSetting<Record<string, unknown>>(db, 'video', {});
+  const initialVideoSetting = await getAppSetting<Record<string, unknown>>(db, 'video', {});
   assert.equal(initialVideoSetting.defaultTheme, 'Vedic Broadcast Reel');
   assert.equal(initialVideoSetting.defaultAnimation, 'cinematic');
 
@@ -145,8 +146,8 @@ test('Video Design catalog exposes only Vedic Broadcast Reel and preserves audio
   assert.equal(patched.preferences.currentTemplateId, 'vedic_broadcast_reel');
   assert.equal(patched.preferences.currentAnimationId, 'dynamic');
 
-  assert.deepEqual(getAppSetting<Record<string, unknown>>(db, 'voice', {}), initialVoice);
-  assert.deepEqual(getAppSetting<Record<string, unknown>>(db, 'brand', {}), initialBrand);
+  assert.deepEqual(await getAppSetting<Record<string, unknown>>(db, 'voice', {}), initialVoice);
+  assert.deepEqual(await getAppSetting<Record<string, unknown>>(db, 'brand', {}), initialBrand);
 
   // Preview data endpoint builds 4 valid stages with layout validation
   const previewRes = await fetch(
@@ -222,13 +223,13 @@ test('Video Design catalog exposes only Vedic Broadcast Reel and preserves audio
 });
 
 test('Vedic Broadcast Reel validates zero overlap, safe margins, zero truncation, localization, and Shorts safe zones across HI/EN & all formats', async () => {
-  const { getDb } = await import('../src/server/db/database');
+  const { getAppDb } = await import('../src/server/db/database');
   const { buildRichSlidesForContent } = await import('../src/server/services/auto_pipeline_service');
   const { getVideoDimensions } = await import('../src/server/engines/video_engine');
   const { validateSlideLayoutForTemplate } = await import('../src/server/engines/image_engine');
   const { getBroadcastStageGeometry } = await import('../src/shared/broadcastReelComposer');
 
-  const db = getDb();
+  const db = getAppDb();
   const contentCases: Array<{ contentType: 'panchang' | 'rashifal' | 'numerology'; signOrNumber: string }> = [
     { contentType: 'panchang', signOrNumber: 'daily' },
     { contentType: 'rashifal', signOrNumber: 'vrishchik' },
@@ -240,7 +241,7 @@ test('Vedic Broadcast Reel validates zero overlap, safe margins, zero truncation
 
   for (const lang of languages) {
     for (const contentCase of contentCases) {
-      const built = buildRichSlidesForContent(db, {
+      const built = await buildRichSlidesForContent(db, {
         date: '2026-12-18',
         locationId: 'ludhiana-in',
         contentType: contentCase.contentType,
@@ -331,12 +332,12 @@ test('Vedic Broadcast Reel validates zero overlap, safe margins, zero truncation
 });
 
 test('Creative PNG generation and 9:16 FFmpeg MP4 video rendering work for Rashifal, Panchang, and Numerology', async () => {
-  const { getDb } = await import('../src/server/db/database');
+  const { getAppDb } = await import('../src/server/db/database');
   const { renderCreativeImage } = await import('../src/server/engines/image_engine');
   const { renderVideoJob } = await import('../src/server/engines/video_engine');
   const { buildRichSlidesForContent } = await import('../src/server/services/auto_pipeline_service');
 
-  const db = getDb();
+  const db = getAppDb();
 
   // Creative PNG generation
   const out = await renderCreativeImage({
@@ -363,7 +364,7 @@ test('Creative PNG generation and 9:16 FFmpeg MP4 video rendering work for Rashi
   ];
 
   for (const bc of broadcastCases) {
-    const built = buildRichSlidesForContent(db, {
+    const built = await buildRichSlidesForContent(db, {
       date: '2026-12-18',
       locationId: 'ludhiana-in',
       contentType: bc.contentType,
@@ -372,10 +373,11 @@ test('Creative PNG generation and 9:16 FFmpeg MP4 video rendering work for Rashi
       slideDurationSec: 2,
     });
     const jobId = `vds_broadcast_${bc.contentType}_${Date.now()}`;
-    db.prepare(
+    await db.run(
       `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-       VALUES (?, 'video_render', 'QUEUED', 0, 'vertical', 'Vedic Broadcast Reel', '{}')`
-    ).run(jobId);
+       VALUES (?, 'video_render', 'QUEUED', 0, 'vertical', 'Vedic Broadcast Reel', '{}')`,
+      jobId
+    );
 
     const res = await renderVideoJob(db, {
       jobId,

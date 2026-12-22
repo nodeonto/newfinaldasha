@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import {
   BrandDesignPreset,
   BrandIdentity,
@@ -130,27 +130,24 @@ const NUMEROLOGY_STARTER_HOOKS: Array<{
   { key: 'NUM_EN_30', language: 'en', sentiment: 'neutral', text: 'Aligning your daily rhythm with your Mulank and Universal Day brings steadier clarity and calmer outcomes.' },
 ];
 
-export function getBrandIdentityForGroup(db: Database.Database, brandGroupId?: number | null): BrandIdentity {
+export async function getBrandIdentityForGroup(db: AppDb, brandGroupId?: number | null): Promise<BrandIdentity> {
   if (!brandGroupId) {
     return resolveBrandIdentity(null);
   }
-  const row = db
-    .prepare(
-      `SELECT name, brand_wordmark, handle_label, website_label, cta_tagline, cta_subscribe_label, cta_subscribe_sub, hashtag_base
-       FROM brand_groups WHERE id = ?`
-    )
-    .get(brandGroupId) as
-    | {
-        name: string;
-        brand_wordmark?: string;
-        handle_label?: string;
-        website_label?: string;
-        cta_tagline?: string;
-        cta_subscribe_label?: string;
-        cta_subscribe_sub?: string;
-        hashtag_base?: string;
-      }
-    | undefined;
+  const row = await db.get<{
+    name: string;
+    brand_wordmark?: string;
+    handle_label?: string;
+    website_label?: string;
+    cta_tagline?: string;
+    cta_subscribe_label?: string;
+    cta_subscribe_sub?: string;
+    hashtag_base?: string;
+  }>(
+    `SELECT name, brand_wordmark, handle_label, website_label, cta_tagline, cta_subscribe_label, cta_subscribe_sub, hashtag_base
+     FROM brand_groups WHERE id = ?`,
+    brandGroupId
+  );
   if (!row) {
     return resolveBrandIdentity(null);
   }
@@ -166,44 +163,34 @@ export function getBrandIdentityForGroup(db: Database.Database, brandGroupId?: n
   });
 }
 
-function assertBrandExists(db: Database.Database, brandGroupId: number): {
+async function assertBrandExists(db: AppDb, brandGroupId: number): Promise<{
   id: number;
   name: string;
   language_scope: 'hi' | 'en' | 'common';
   include_videos: number;
   include_carousels: number;
   include_images: number;
-} {
-  const row = db
-    .prepare(
-      `SELECT id, name, language_scope, include_videos, include_carousels, include_images
-       FROM brand_groups WHERE id = ?`
-    )
-    .get(brandGroupId) as
-    | {
-        id: number;
-        name: string;
-        language_scope: 'hi' | 'en' | 'common';
-        include_videos: number;
-        include_carousels: number;
-        include_images: number;
-      }
-    | undefined;
+}> {
+  const row = await db.get<{
+    id: number;
+    name: string;
+    language_scope: 'hi' | 'en' | 'common';
+    include_videos: number;
+    include_carousels: number;
+    include_images: number;
+  }>(
+    `SELECT id, name, language_scope, include_videos, include_carousels, include_images
+     FROM brand_groups WHERE id = ?`,
+    brandGroupId
+  );
   if (!row) {
     throw new Error(`Brand ID ${brandGroupId} not found.`);
   }
   return row;
 }
 
-export function listBrandDesigns(db: Database.Database, brandGroupId: number): BrandDesignItem[] {
-  const rows = db
-    .prepare(
-      `SELECT design_key, brand_group_id, template_id, display_name, deity_key, is_light_theme, is_active, created_at, updated_at
-       FROM brand_designs
-       WHERE brand_group_id = ?
-       ORDER BY is_active DESC, deity_key ASC, is_light_theme DESC, design_key ASC`
-    )
-    .all(brandGroupId) as Array<{
+export async function listBrandDesigns(db: AppDb, brandGroupId: number): Promise<BrandDesignItem[]> {
+  const rows = await db.all<{
     design_key: string;
     brand_group_id: number;
     template_id: string;
@@ -213,7 +200,13 @@ export function listBrandDesigns(db: Database.Database, brandGroupId: number): B
     is_active: number;
     created_at: string;
     updated_at: string;
-  }>;
+  }>(
+    `SELECT design_key, brand_group_id, template_id, display_name, deity_key, is_light_theme, is_active, created_at, updated_at
+     FROM brand_designs
+     WHERE brand_group_id = ?
+     ORDER BY is_active DESC, deity_key ASC, is_light_theme DESC, design_key ASC`,
+    brandGroupId
+  );
 
   return rows.map((r) => ({
     designKey: r.design_key,
@@ -228,112 +221,130 @@ export function listBrandDesigns(db: Database.Database, brandGroupId: number): B
   }));
 }
 
-export function getAllowedTemplateIdsForBrand(db: Database.Database, brandGroupId: number): string[] {
-  const rows = db
-    .prepare(`SELECT template_id FROM brand_designs WHERE brand_group_id = ? AND is_active = 1 ORDER BY design_key ASC`)
-    .all(brandGroupId) as Array<{ template_id: string }>;
+export async function getAllowedTemplateIdsForBrand(db: AppDb, brandGroupId: number): Promise<string[]> {
+  const rows = await db.all<{ template_id: string }>(
+    `SELECT template_id FROM brand_designs WHERE brand_group_id = ? AND is_active = 1 ORDER BY design_key ASC`,
+    brandGroupId
+  );
   return Array.from(new Set(rows.map((r) => r.template_id)));
 }
 
-export function addBrandDesign(
-  db: Database.Database,
+export async function addBrandDesign(
+  db: AppDb,
   brandGroupId: number,
   params: { templateId: string; displayName?: string }
-): BrandDesignItem {
-  const brand = assertBrandExists(db, brandGroupId);
+): Promise<BrandDesignItem> {
+  const brand = await assertBrandExists(db, brandGroupId);
   const tpl = resolveVideoTemplate(params.templateId);
   const designKey = `b${brandGroupId}:${tpl.id}`;
   const displayName = (params.displayName || '').trim() || `${tpl.name} (${brand.name})`;
 
-  db.prepare(
+  await db.run(
     `INSERT INTO brand_designs (design_key, brand_group_id, template_id, display_name, deity_key, is_light_theme, is_active)
      VALUES (?, ?, ?, ?, ?, ?, 1)
      ON CONFLICT(design_key) DO UPDATE SET
        is_active = 1,
        display_name = excluded.display_name,
-       updated_at = datetime('now')`
-  ).run(designKey, brandGroupId, tpl.id, displayName, tpl.deityKey, tpl.colors.isLightTheme ? 1 : 0);
+       updated_at = datetime('now')`,
+    designKey,
+    brandGroupId,
+    tpl.id,
+    displayName,
+    tpl.deityKey,
+    tpl.colors.isLightTheme ? 1 : 0
+  );
 
-  return listBrandDesigns(db, brandGroupId).find((d) => d.designKey === designKey)!;
+  return (await listBrandDesigns(db, brandGroupId)).find((d) => d.designKey === designKey)!;
 }
 
-export function importBrandDesignPack(
-  db: Database.Database,
+export async function importBrandDesignPack(
+  db: AppDb,
   brandGroupId: number,
   preset: BrandDesignPreset,
   lordKey?: KeptLordKey | 'all' | null
-): { added: number; totalActive: number } {
-  const brand = assertBrandExists(db, brandGroupId);
-  const brandRow = db
-    .prepare(`SELECT content_types_json FROM brand_groups WHERE id = ?`)
-    .get(brandGroupId) as { content_types_json: string | null } | undefined;
+): Promise<{ added: number; totalActive: number }> {
+  const brand = await assertBrandExists(db, brandGroupId);
+  const brandRow = await db.get<{ content_types_json: string | null }>(
+    `SELECT content_types_json FROM brand_groups WHERE id = ?`,
+    brandGroupId
+  );
   const expansionSlug = resolveBrandExpansionSlug(brand.name, brandRow?.content_types_json);
   const templateIds = selectStarterDesignTemplateIds(preset, lordKey, expansionSlug);
   const templateMap = new Map(TEMPLATE_LIST.map((t) => [t.id, t]));
 
-  const insert = db.prepare(
-    `INSERT INTO brand_designs (design_key, brand_group_id, template_id, display_name, deity_key, is_light_theme, is_active)
-     VALUES (?, ?, ?, ?, ?, ?, 1)
-     ON CONFLICT(design_key) DO UPDATE SET is_active = 1, updated_at = datetime('now')`
-  );
-
   let added = 0;
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const tplId of templateIds) {
       const tpl = templateMap.get(tplId);
       if (!tpl) continue;
       const key = `b${brandGroupId}:${tpl.id}`;
-      const existing = db.prepare(`SELECT is_active FROM brand_designs WHERE design_key = ?`).get(key) as
-        | { is_active: number }
-        | undefined;
-      insert.run(key, brandGroupId, tpl.id, `${tpl.name} (${brand.name})`, tpl.deityKey, tpl.colors.isLightTheme ? 1 : 0);
+      const existing = await tx.get<{ is_active: number }>(
+        `SELECT is_active FROM brand_designs WHERE design_key = ?`,
+        key
+      );
+      await tx.run(
+        `INSERT INTO brand_designs (design_key, brand_group_id, template_id, display_name, deity_key, is_light_theme, is_active)
+         VALUES (?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(design_key) DO UPDATE SET is_active = 1, updated_at = datetime('now')`,
+        key,
+        brandGroupId,
+        tpl.id,
+        `${tpl.name} (${brand.name})`,
+        tpl.deityKey,
+        tpl.colors.isLightTheme ? 1 : 0
+      );
       if (!existing || !existing.is_active) added++;
     }
   });
-  tx();
 
-  const totalActive = getAllowedTemplateIdsForBrand(db, brandGroupId).length;
+  const totalActive = (await getAllowedTemplateIdsForBrand(db, brandGroupId)).length;
   return { added, totalActive };
 }
 
-export function updateBrandDesign(
-  db: Database.Database,
+export async function updateBrandDesign(
+  db: AppDb,
   brandGroupId: number,
   designKey: string,
   patch: { displayName?: string; isActive?: boolean }
-): BrandDesignItem {
-  const existing = db
-    .prepare(`SELECT * FROM brand_designs WHERE design_key = ? AND brand_group_id = ?`)
-    .get(designKey, brandGroupId) as { display_name: string; is_active: number } | undefined;
+): Promise<BrandDesignItem> {
+  const existing = await db.get<{ display_name: string; is_active: number }>(
+    `SELECT * FROM brand_designs WHERE design_key = ? AND brand_group_id = ?`,
+    designKey,
+    brandGroupId
+  );
   if (!existing) {
     throw new Error('Brand design not found.');
   }
   const nextName = patch.displayName ? patch.displayName.trim().slice(0, 120) : existing.display_name;
   const nextActive = patch.isActive !== undefined ? (patch.isActive ? 1 : 0) : existing.is_active;
 
-  db.prepare(
+  await db.run(
     `UPDATE brand_designs
      SET display_name = ?, is_active = ?, updated_at = datetime('now')
-     WHERE design_key = ? AND brand_group_id = ?`
-  ).run(nextName, nextActive, designKey, brandGroupId);
+     WHERE design_key = ? AND brand_group_id = ?`,
+    nextName,
+    nextActive,
+    designKey,
+    brandGroupId
+  );
 
-  return listBrandDesigns(db, brandGroupId).find((d) => d.designKey === designKey)!;
+  return (await listBrandDesigns(db, brandGroupId)).find((d) => d.designKey === designKey)!;
 }
 
-export function deleteBrandDesign(db: Database.Database, brandGroupId: number, designKey: string): void {
-  db.prepare(`DELETE FROM brand_designs WHERE design_key = ? AND brand_group_id = ?`).run(designKey, brandGroupId);
+export async function deleteBrandDesign(db: AppDb, brandGroupId: number, designKey: string): Promise<void> {
+  await db.run(`DELETE FROM brand_designs WHERE design_key = ? AND brand_group_id = ?`, designKey, brandGroupId);
 }
 
-export function clearBrandDesigns(db: Database.Database, brandGroupId: number): number {
-  const info = db.prepare(`DELETE FROM brand_designs WHERE brand_group_id = ?`).run(brandGroupId);
+export async function clearBrandDesigns(db: AppDb, brandGroupId: number): Promise<number> {
+  const info = await db.run(`DELETE FROM brand_designs WHERE brand_group_id = ?`, brandGroupId);
   return info.changes;
 }
 
-export function listBrandHooks(
-  db: Database.Database,
+export async function listBrandHooks(
+  db: AppDb,
   brandGroupId: number,
   filters?: { language?: 'hi' | 'en'; category?: 'hook' | 'reel_hook_3rashi' | 'opening_hook'; search?: string; limit?: number }
-): BrandHookItem[] {
+): Promise<BrandHookItem[]> {
   const where: string[] = [`brand_group_id = ?`, `category IN ('hook', 'reel_hook_3rashi', 'opening_hook')`];
   const args: Array<string | number> = [brandGroupId];
 
@@ -351,15 +362,7 @@ export function listBrandHooks(
   }
 
   const limit = Math.max(1, Math.min(5000, filters?.limit ?? 2500));
-  const rows = db
-    .prepare(
-      `SELECT id, phrase_key, brand_group_id, language, category, sentiment, text, cooldown_days, is_active, created_at
-       FROM phrases
-       WHERE ${where.join(' AND ')}
-       ORDER BY is_active DESC, id DESC
-       LIMIT ?`
-    )
-    .all(...args, limit) as Array<{
+  const rows = await db.all<{
     id: number;
     phrase_key: string;
     brand_group_id: number;
@@ -370,7 +373,15 @@ export function listBrandHooks(
     cooldown_days: number;
     is_active: number;
     created_at: string;
-  }>;
+  }>(
+    `SELECT id, phrase_key, brand_group_id, language, category, sentiment, text, cooldown_days, is_active, created_at
+     FROM phrases
+     WHERE ${where.join(' AND ')}
+     ORDER BY is_active DESC, id DESC
+     LIMIT ?`,
+    ...args,
+    limit
+  );
 
   return rows.map((r) => ({
     id: r.id,
@@ -386,8 +397,8 @@ export function listBrandHooks(
   }));
 }
 
-export function createBrandHook(
-  db: Database.Database,
+export async function createBrandHook(
+  db: AppDb,
   brandGroupId: number,
   params: {
     text: string;
@@ -396,8 +407,8 @@ export function createBrandHook(
     sentiment?: 'positive' | 'neutral' | 'cautious';
     cooldownDays?: number;
   }
-): BrandHookItem {
-  assertBrandExists(db, brandGroupId);
+): Promise<BrandHookItem> {
+  await assertBrandExists(db, brandGroupId);
   const cleanText = params.text.trim();
   if (!cleanText || cleanText.length < 6) {
     throw new Error('Hook text must be at least 6 characters.');
@@ -412,35 +423,42 @@ export function createBrandHook(
   const cooldownDays = Math.max(1, Math.min(90, Math.round(params.cooldownDays ?? 14)));
   const norm = normalizeText(cleanText);
 
-  const existing = db
-    .prepare(
-      `SELECT id, text FROM phrases
-       WHERE brand_group_id = ? AND language = ? AND category = ?`
-    )
-    .all(brandGroupId, params.language, category) as Array<{ id: number; text: string }>;
+  const existing = await db.all<{ id: number; text: string }>(
+    `SELECT id, text FROM phrases
+     WHERE brand_group_id = ? AND language = ? AND category = ?`,
+    brandGroupId,
+    params.language,
+    category
+  );
   const dup = existing.find((e) => normalizeText(e.text) === norm);
   if (dup) {
-    db.prepare(`UPDATE phrases SET is_active = 1 WHERE id = ? AND brand_group_id = ?`).run(dup.id, brandGroupId);
-    return listBrandHooks(db, brandGroupId, { limit: 5000 }).find((h) => h.id === dup.id)!;
+    await db.run(`UPDATE phrases SET is_active = 1 WHERE id = ? AND brand_group_id = ?`, dup.id, brandGroupId);
+    return (await listBrandHooks(db, brandGroupId, { limit: 5000 })).find((h) => h.id === dup.id)!;
   }
 
   const phraseKey = `B${brandGroupId}_${category.toUpperCase()}_${params.language.toUpperCase()}_${crypto
     .randomBytes(4)
     .toString('hex')}`;
 
-  const info = db
-    .prepare(
-      `INSERT INTO phrases (
-         phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, brand_group_id, is_active
-       ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, 1)`
-    )
-    .run(phraseKey, params.language, category, sentiment, cleanText, JSON.stringify([`brand_${brandGroupId}`]), cooldownDays, brandGroupId);
+  const info = await db.run(
+    `INSERT INTO phrases (
+       phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, brand_group_id, is_active
+     ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, 1)`,
+    phraseKey,
+    params.language,
+    category,
+    sentiment,
+    cleanText,
+    JSON.stringify([`brand_${brandGroupId}`]),
+    cooldownDays,
+    brandGroupId
+  );
 
-  return listBrandHooks(db, brandGroupId, { limit: 1000 }).find((h) => h.id === Number(info.lastInsertRowid))!;
+  return (await listBrandHooks(db, brandGroupId, { limit: 1000 })).find((h) => h.id === Number(info.lastInsertRowid))!;
 }
 
-export function bulkImportBrandHooks(
-  db: Database.Database,
+export async function bulkImportBrandHooks(
+  db: AppDb,
   brandGroupId: number,
   params: {
     lines: string[];
@@ -449,26 +467,23 @@ export function bulkImportBrandHooks(
     sentiment?: 'positive' | 'neutral' | 'cautious';
     cooldownDays?: number;
   }
-): { added: number; skippedDuplicates: number } {
-  assertBrandExists(db, brandGroupId);
+): Promise<{ added: number; skippedDuplicates: number }> {
+  await assertBrandExists(db, brandGroupId);
   const category = params.category === 'reel_hook_3rashi' ? 'reel_hook_3rashi' : 'hook';
   const sentiment = params.sentiment || 'neutral';
   const cooldownDays = Math.max(1, Math.min(90, Math.round(params.cooldownDays ?? 14)));
 
-  const existing = db
-    .prepare(`SELECT text FROM phrases WHERE brand_group_id = ? AND language = ? AND category = ?`)
-    .all(brandGroupId, params.language, category) as Array<{ text: string }>;
-  const seen = new Set(existing.map((e) => normalizeText(e.text)));
-
-  const insert = db.prepare(
-    `INSERT INTO phrases (
-       phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, brand_group_id, is_active
-     ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, 1)`
+  const existing = await db.all<{ text: string }>(
+    `SELECT text FROM phrases WHERE brand_group_id = ? AND language = ? AND category = ?`,
+    brandGroupId,
+    params.language,
+    category
   );
+  const seen = new Set(existing.map((e) => normalizeText(e.text)));
 
   let added = 0;
   let skippedDuplicates = 0;
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const raw of params.lines) {
       const clean = raw.trim();
       if (clean.length < 6) continue;
@@ -481,22 +496,33 @@ export function bulkImportBrandHooks(
       const phraseKey = `B${brandGroupId}_${category.toUpperCase()}_${params.language.toUpperCase()}_${crypto
         .randomBytes(4)
         .toString('hex')}`;
-      insert.run(phraseKey, params.language, category, sentiment, clean, JSON.stringify([`brand_${brandGroupId}`]), cooldownDays, brandGroupId);
+      await tx.run(
+        `INSERT INTO phrases (
+           phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, brand_group_id, is_active
+         ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, 1)`,
+        phraseKey,
+        params.language,
+        category,
+        sentiment,
+        clean,
+        JSON.stringify([`brand_${brandGroupId}`]),
+        cooldownDays,
+        brandGroupId
+      );
       added++;
     }
   });
-  tx();
 
   return { added, skippedDuplicates };
 }
 
-export function importStarterHooksForBrand(
-  db: Database.Database,
+export async function importStarterHooksForBrand(
+  db: AppDb,
   brandGroupId: number,
   pack: StarterHookPack
-): { added: number; totalActive: number } {
-  const brand = assertBrandExists(db, brandGroupId);
-  const identity = getBrandIdentityForGroup(db, brandGroupId);
+): Promise<{ added: number; totalActive: number }> {
+  const brand = await assertBrandExists(db, brandGroupId);
+  const identity = await getBrandIdentityForGroup(db, brandGroupId);
 
   const include3Rashi = pack === 'rashifal' || pack === 'rashifal_3rashi' || pack === 'both' || pack === 'all_starters';
   const includeOpening = pack === 'panchang' || pack === 'opening_hooks' || pack === 'both' || pack === 'all_starters';
@@ -508,17 +534,7 @@ export function importStarterHooksForBrand(
 
   const starters =
     cats.length > 0
-      ? (db
-          .prepare(
-            `SELECT phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days
-             FROM phrases
-             WHERE brand_group_id IS NULL
-               AND is_active = 1
-               AND category IN (${cats.map(() => '?').join(',')})
-               AND phrase_key NOT LIKE 'RASHIFAL_%'
-             ORDER BY id ASC`
-          )
-          .all(...cats) as Array<{
+      ? await db.all<{
           phrase_key: string;
           language: 'hi' | 'en';
           category: string;
@@ -528,19 +544,27 @@ export function importStarterHooksForBrand(
           text: string;
           tags: string;
           cooldown_days: number;
-        }>)
+        }>(
+          `SELECT phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days
+           FROM phrases
+           WHERE brand_group_id IS NULL
+             AND is_active = 1
+             AND category IN (${cats.map(() => '?').join(',')})
+             AND phrase_key NOT LIKE 'RASHIFAL_%'
+           ORDER BY id ASC`,
+          ...cats
+        )
       : [];
 
-  const existing = db
-    .prepare(`SELECT language, category, text FROM phrases WHERE brand_group_id = ?`)
-    .all(brandGroupId) as Array<{ language: string; category: string; text: string }>;
+  const existing = await db.all<{ language: string; category: string; text: string }>(
+    `SELECT language, category, text FROM phrases WHERE brand_group_id = ?`,
+    brandGroupId
+  );
   const existingSet = new Set(existing.map((e) => `${e.language}::${e.category}::${normalizeText(e.text)}`));
 
-  const insert = db.prepare(
-    `INSERT OR IGNORE INTO phrases (
-       phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, brand_group_id, is_active
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-  );
+  const insertSql = `INSERT OR IGNORE INTO phrases (
+     phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, brand_group_id, is_active
+   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`;
 
   const personalizeStarterText = (rawText: string): string => {
     const wordmark = identity.brandWordmark || brand.name;
@@ -552,14 +576,15 @@ export function importStarterHooksForBrand(
   };
 
   let added = 0;
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const s of starters) {
       const text = s.category === 'hook' ? personalizeStarterText(s.text) : s.text;
       const fp = `${s.language}::${s.category}::${normalizeText(text)}`;
       if (existingSet.has(fp)) continue;
       existingSet.add(fp);
       const key = `B${brandGroupId}_${s.phrase_key}`;
-      const info = insert.run(
+      const info = await tx.run(
+        insertSql,
         key,
         s.language,
         s.category,
@@ -580,7 +605,8 @@ export function importStarterHooksForBrand(
         if (existingSet.has(fp)) continue;
         existingSet.add(fp);
         const key = `B${brandGroupId}_${n.key}`;
-        const info = insert.run(
+        const info = await tx.run(
+          insertSql,
           key,
           n.language,
           'hook',
@@ -596,29 +622,30 @@ export function importStarterHooksForBrand(
       }
     }
   });
-  tx();
 
-  const totalActive = (
-    db
-      .prepare(
+  const totalActive =
+    (
+      await db.get<{ c: number }>(
         `SELECT COUNT(*) AS c FROM phrases
-         WHERE brand_group_id = ? AND is_active = 1 AND category IN ('hook', 'reel_hook_3rashi', 'opening_hook')`
+         WHERE brand_group_id = ? AND is_active = 1 AND category IN ('hook', 'reel_hook_3rashi', 'opening_hook')`,
+        brandGroupId
       )
-      .get(brandGroupId) as { c: number }
-  ).c;
+    )?.c ?? 0;
 
   return { added, totalActive };
 }
 
-export function updateBrandHook(
-  db: Database.Database,
+export async function updateBrandHook(
+  db: AppDb,
   brandGroupId: number,
   hookId: number,
   patch: { text?: string; isActive?: boolean }
-): BrandHookItem {
-  const existing = db
-    .prepare(`SELECT id, text, is_active FROM phrases WHERE id = ? AND brand_group_id = ?`)
-    .get(hookId, brandGroupId) as { id: number; text: string; is_active: number } | undefined;
+): Promise<BrandHookItem> {
+  const existing = await db.get<{ id: number; text: string; is_active: number }>(
+    `SELECT id, text, is_active FROM phrases WHERE id = ? AND brand_group_id = ?`,
+    hookId,
+    brandGroupId
+  );
   if (!existing) {
     throw new Error('Brand hook not found.');
   }
@@ -627,53 +654,53 @@ export function updateBrandHook(
     throw new Error('Hook text must be at least 6 characters.');
   }
   const nextActive = patch.isActive !== undefined ? (patch.isActive ? 1 : 0) : existing.is_active;
-  db.prepare(`UPDATE phrases SET text = ?, is_active = ? WHERE id = ? AND brand_group_id = ?`).run(
+  await db.run(
+    `UPDATE phrases SET text = ?, is_active = ? WHERE id = ? AND brand_group_id = ?`,
     nextText,
     nextActive,
     hookId,
     brandGroupId
   );
-  return listBrandHooks(db, brandGroupId, { limit: 1000 }).find((h) => h.id === hookId)!;
+  return (await listBrandHooks(db, brandGroupId, { limit: 1000 })).find((h) => h.id === hookId)!;
 }
 
-export function deleteBrandHook(db: Database.Database, brandGroupId: number, hookId: number): void {
-  db.prepare(`DELETE FROM phrases WHERE id = ? AND brand_group_id = ?`).run(hookId, brandGroupId);
+export async function deleteBrandHook(db: AppDb, brandGroupId: number, hookId: number): Promise<void> {
+  await db.run(`DELETE FROM phrases WHERE id = ? AND brand_group_id = ?`, hookId, brandGroupId);
 }
 
-export function clearBrandHooks(db: Database.Database, brandGroupId: number): number {
-  const info = db
-    .prepare(`DELETE FROM phrases WHERE brand_group_id = ? AND category IN ('hook', 'reel_hook_3rashi', 'opening_hook')`)
-    .run(brandGroupId);
+export async function clearBrandHooks(db: AppDb, brandGroupId: number): Promise<number> {
+  const info = await db.run(
+    `DELETE FROM phrases WHERE brand_group_id = ? AND category IN ('hook', 'reel_hook_3rashi', 'opening_hook')`,
+    brandGroupId
+  );
   return info.changes;
 }
 
-export function getBrandReadinessSummary(db: Database.Database, brandGroupId: number): BrandReadinessSummary {
-  const brand = assertBrandExists(db, brandGroupId);
-  const designCounts = db
-    .prepare(
-      `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active
-       FROM brand_designs WHERE brand_group_id = ?`
-    )
-    .get(brandGroupId) as { total: number; active: number | null };
+export async function getBrandReadinessSummary(db: AppDb, brandGroupId: number): Promise<BrandReadinessSummary> {
+  const brand = await assertBrandExists(db, brandGroupId);
+  const designCounts = await db.get<{ total: number; active: number | null }>(
+    `SELECT COUNT(*) AS total,
+            SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active
+     FROM brand_designs WHERE brand_group_id = ?`,
+    brandGroupId
+  );
 
-  const hookCounts = db
-    .prepare(
-      `SELECT SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS total_active,
-              SUM(CASE WHEN is_active = 1 AND language = 'hi' THEN 1 ELSE 0 END) AS active_hi,
-              SUM(CASE WHEN is_active = 1 AND language = 'en' THEN 1 ELSE 0 END) AS active_en,
-              SUM(CASE WHEN is_active = 1 AND category IN ('hook', 'opening_hook') THEN 1 ELSE 0 END) AS active_opening,
-              SUM(CASE WHEN is_active = 1 AND category = 'reel_hook_3rashi' THEN 1 ELSE 0 END) AS active_3rashi
-       FROM phrases
-       WHERE brand_group_id = ? AND category IN ('hook', 'reel_hook_3rashi', 'opening_hook')`
-    )
-    .get(brandGroupId) as {
+  const hookCounts = await db.get<{
     total_active: number | null;
     active_hi: number | null;
     active_en: number | null;
     active_opening: number | null;
     active_3rashi: number | null;
-  };
+  }>(
+    `SELECT SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS total_active,
+            SUM(CASE WHEN is_active = 1 AND language = 'hi' THEN 1 ELSE 0 END) AS active_hi,
+            SUM(CASE WHEN is_active = 1 AND language = 'en' THEN 1 ELSE 0 END) AS active_en,
+            SUM(CASE WHEN is_active = 1 AND category IN ('hook', 'opening_hook') THEN 1 ELSE 0 END) AS active_opening,
+            SUM(CASE WHEN is_active = 1 AND category = 'reel_hook_3rashi' THEN 1 ELSE 0 END) AS active_3rashi
+     FROM phrases
+     WHERE brand_group_id = ? AND category IN ('hook', 'reel_hook_3rashi', 'opening_hook')`,
+    brandGroupId
+  );
 
   const activeDesignCount = Number(designCounts?.active || 0);
   const totalDesignCount = Number(designCounts?.total || 0);

@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
+import { createSqliteAppDb, type AppDb } from '../src/server/db/app_db';
 import { initSchema } from '../src/server/db/database';
 import { INITIAL_PHRASE_BANK } from '../src/server/db/seed_phrases';
 import { pickUniqueThreeRashiHook } from '../src/server/engines/uniqueness_engine';
@@ -23,17 +24,17 @@ import { validateBroadcastSlideLayout } from '../src/shared/broadcastReelCompose
 import { TEMPLATE_LIST } from '../src/shared/videoDesignSystem';
 import { getVisualTheme } from '../src/server/engines/theme_engine';
 
-function createTempTestDb(): { db: Database.Database; cleanup: () => void } {
+function createTempTestDb(): { rawDb: Database.Database; db: AppDb; cleanup: () => void } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dashamarg-triple-rashi-'));
   const dbPath = path.join(tmpDir, 'test.db');
-  const db = new Database(dbPath);
-  initSchema(db);
-  db.prepare(
+  const rawDb = new Database(dbPath);
+  initSchema(rawDb);
+  rawDb.prepare(
     `INSERT OR IGNORE INTO locations (id, name, state, country, latitude, longitude, elevation, timezone, is_default)
      VALUES ('ludhiana-in', 'Ludhiana', 'Punjab', 'India', 30.900965, 75.857277, 247, 'Asia/Kolkata', 1)`
   ).run();
 
-  const insertPhrase = db.prepare(
+  const insertPhrase = rawDb.prepare(
     `INSERT OR IGNORE INTO phrases (phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, is_active)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
   );
@@ -52,15 +53,16 @@ function createTempTestDb(): { db: Database.Database; cleanup: () => void } {
   }
 
   return {
-    db,
+    rawDb,
+    db: createSqliteAppDb(rawDb),
     cleanup: () => {
-      db.close();
+      rawDb.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     },
   };
 }
 
-test('Multi-hook bank seeds 124 Hindi + 124 English 3-Rashi hooks and prevents duplicates across same-day batches', () => {
+test('Multi-hook bank seeds 124 Hindi + 124 English 3-Rashi hooks and prevents duplicates across same-day batches', async () => {
   const hiHooks = INITIAL_PHRASE_BANK.filter((p) => p.category === 'reel_hook_3rashi' && p.language === 'hi');
   const enHooks = INITIAL_PHRASE_BANK.filter((p) => p.category === 'reel_hook_3rashi' && p.language === 'en');
   assert.equal(hiHooks.length, 124);
@@ -74,7 +76,7 @@ test('Multi-hook bank seeds 124 Hindi + 124 English 3-Rashi hooks and prevents d
       const exclude = new Set<number>();
 
       for (let b = 0; b < 4; b++) {
-        const res = pickUniqueThreeRashiHook(db, {
+        const res = await pickUniqueThreeRashiHook(db, {
           language: lang,
           date: '2026-12-19',
           seedHex: `seed-${lang}-${b}`,
@@ -100,26 +102,23 @@ test('Multi-hook bank seeds 124 Hindi + 124 English 3-Rashi hooks and prevents d
         exclude.add(res.phraseId!);
       }
 
-      const historyCount = (
-        db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM phrase_history ph
-             JOIN phrases p ON p.id = ph.phrase_id
-             WHERE p.category = 'reel_hook_3rashi' AND p.language = ?`
-          )
-          .get(lang) as { cnt: number }
-      ).cnt;
-      assert.equal(historyCount, 4);
+      const historyRow = await db.get<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM phrase_history ph
+         JOIN phrases p ON p.id = ph.phrase_id
+         WHERE p.category = 'reel_hook_3rashi' AND p.language = ?`,
+        lang
+      );
+      assert.equal(historyRow?.cnt ?? 0, 4);
     }
   } finally {
     cleanup();
   }
 });
 
-test('3-Rashi slide builder enforces single language per video, builds 5 structured slides, and preserves Single-Rashi mode', () => {
+test('3-Rashi slide builder enforces single language per video, builds 5 structured slides, and preserves Single-Rashi mode', async () => {
   const { db, cleanup } = createTempTestDb();
   try {
-    const hiBuilt = buildRichSlidesForContent(db, {
+    const hiBuilt = await buildRichSlidesForContent(db, {
       date: '2026-12-19',
       locationId: 'ludhiana-in',
       contentType: 'rashifal',
@@ -146,7 +145,7 @@ test('3-Rashi slide builder enforces single language per video, builds 5 structu
       assert.equal(/\b(Mars|Venus|Mercury)\b/.test(slide.broadcastMeta?.multiSigns?.[0]?.rulerLabel || ''), false);
     }
 
-    const enBuilt = buildRichSlidesForContent(db, {
+    const enBuilt = await buildRichSlidesForContent(db, {
       date: '2026-12-19',
       locationId: 'ludhiana-in',
       contentType: 'rashifal',
@@ -172,7 +171,7 @@ test('3-Rashi slide builder enforces single language per video, builds 5 structu
     }
 
     // Single-Rashi mode still works cleanly
-    const singleBuilt = buildRichSlidesForContent(db, {
+    const singleBuilt = await buildRichSlidesForContent(db, {
       date: '2026-12-19',
       locationId: 'ludhiana-in',
       contentType: 'rashifal',
@@ -193,7 +192,7 @@ test('3-Rashi slide builder enforces single language per video, builds 5 structu
 test('All 1872 templates across vertical, landscape, and square pass layout validation and render valid PNGs for 3-Rashi slides', async () => {
   const { db, cleanup } = createTempTestDb();
   try {
-    const built = buildRichSlidesForContent(db, {
+    const built = await buildRichSlidesForContent(db, {
       date: '2026-12-19',
       locationId: 'ludhiana-in',
       contentType: 'rashifal',

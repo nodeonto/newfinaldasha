@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 import { RASHIS } from './ephemeris_engine';
 import { DailyPanchangResult } from './panchang_engine';
@@ -1023,7 +1023,7 @@ function buildNumerologyDeck(
 }
 
 export async function generateCarouselOrImageDeck(
-  db: Database.Database,
+  db: AppDb,
   params: {
     date: string;
     locationId?: string;
@@ -1041,13 +1041,13 @@ export async function generateCarouselOrImageDeck(
   }
 ): Promise<GeneratedCarouselDeck> {
   fs.mkdirSync(config.carouselsDir, { recursive: true });
-  const loc = getLocationById(db, params.locationId);
-  const panchang = getOrComputeDailyAstronomy(db, params.date, loc.id);
+  const loc = await getLocationById(db, params.locationId);
+  const panchang = await getOrComputeDailyAstronomy(db, params.date, loc.id);
   const format: CarouselFormatId = params.format || '4:5';
   const themeId: CarouselThemeId = params.themeId || 'vedic_broadcast_reel';
   const identity =
     params.brandIdentity ||
-    (params.brandGroupId ? getBrandIdentityForGroup(db, params.brandGroupId) : resolveBrandIdentity(null));
+    (params.brandGroupId ? await getBrandIdentityForGroup(db, params.brandGroupId) : resolveBrandIdentity(null));
   const isHiLang = params.language !== 'en';
   const signOrNumber =
     params.signOrNumber ||
@@ -1090,7 +1090,7 @@ export async function generateCarouselOrImageDeck(
     slides = built.slides;
     specs = built.specs;
   } else if (params.contentType === 'dosh_upay') {
-    const built = buildDoshUpayCarouselDeckData(db, {
+    const built = await buildDoshUpayCarouselDeckData(db, {
       brandGroupId: params.brandGroupId,
       date: params.date,
       locationName: loc.name,
@@ -1110,7 +1110,7 @@ export async function generateCarouselOrImageDeck(
       brandHookText = built.hookText;
     }
   } else if (params.contentType === 'vastu') {
-    const built = buildVastuCarouselDeckData(db, {
+    const built = await buildVastuCarouselDeckData(db, {
       brandGroupId: params.brandGroupId,
       date: params.date,
       locationName: loc.name,
@@ -1130,7 +1130,7 @@ export async function generateCarouselOrImageDeck(
       brandHookText = built.hookText;
     }
   } else if (params.contentType === 'palmistry') {
-    const built = buildPalmistryCarouselDeckData(db, {
+    const built = await buildPalmistryCarouselDeckData(db, {
       brandGroupId: params.brandGroupId,
       brandIdentity: identity,
       date: params.date,
@@ -1151,25 +1151,23 @@ export async function generateCarouselOrImageDeck(
       brandHookText = built.hookText;
     }
   } else {
-    const kRow = (params.knowledgeEntryKey
-      ? db.prepare(`SELECT * FROM knowledge_entries WHERE entry_key = ?`).get(params.knowledgeEntryKey)
-      : db
-          .prepare(
-            `SELECT * FROM knowledge_entries
-             WHERE is_active = 1 AND (language = ? OR language = 'common')
-             ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, id ASC LIMIT 1`
-          )
-          .get(params.language)) as
-      | {
-          id: number;
-          entry_key: string;
-          title: string;
-          subtitle: string;
-          slides_json: string;
-          caption: string;
-          hashtags_json: string;
-        }
-      | undefined;
+    type KnowledgeRow = {
+      id: number;
+      entry_key: string;
+      title: string;
+      subtitle: string;
+      slides_json: string;
+      caption: string;
+      hashtags_json: string;
+    };
+    const kRow = await (params.knowledgeEntryKey
+      ? db.get<KnowledgeRow>(`SELECT * FROM knowledge_entries WHERE entry_key = ?`, [params.knowledgeEntryKey])
+      : db.get<KnowledgeRow>(
+          `SELECT * FROM knowledge_entries
+           WHERE is_active = 1 AND (language = ? OR language = 'common')
+           ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, id ASC LIMIT 1`,
+          [params.language]
+        ));
 
     if (!kRow) {
       throw new Error('No active knowledge entries found in library.');
@@ -1212,7 +1210,7 @@ export async function generateCarouselOrImageDeck(
     title = kRow.title;
     caption = kRow.caption || kRow.title;
     hashtags = (JSON.parse(kRow.hashtags_json || '[]') as string[]).join(' ');
-    db.prepare(`UPDATE knowledge_entries SET last_used_at = datetime('now') WHERE id = ?`).run(kRow.id);
+    await db.run(`UPDATE knowledge_entries SET last_used_at = datetime('now') WHERE id = ?`, [kRow.id]);
   }
 
   const deckHookLang: 'hi' | 'en' = params.language === 'en' ? 'en' : 'hi';
@@ -1239,7 +1237,7 @@ export async function generateCarouselOrImageDeck(
           : isHiLang
             ? signMeta.hindi
             : signMeta.sanskrit;
-      const tripleRes = pickUniqueThreeRashiHook(db, {
+      const tripleRes = await pickUniqueThreeRashiHook(db, {
         date: params.date,
         language: deckHookLang,
         signsLabel,
@@ -1257,7 +1255,7 @@ export async function generateCarouselOrImageDeck(
       }
     }
     if (!brandHookText && params.contentType !== 'dosh_upay' && params.contentType !== 'vastu' && params.contentType !== 'palmistry') {
-      const hookPick = selectUniquePhrase(db, {
+      const hookPick = await selectUniquePhrase(db, {
         language: deckHookLang,
         category: 'hook',
         seedHex,
@@ -1349,15 +1347,13 @@ export async function generateCarouselOrImageDeck(
     }
   });
 
-  const info = db
-    .prepare(
-      `INSERT INTO image_carousels (
-         deck_key, date, location_id, media_type, content_type, sign_or_number,
-         language, format, template_theme, title, caption, hashtags,
-         slide_count, slides_json, file_paths_json, content_hash, approval_status, brand_group_id, category_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?)`
-    )
-    .run(
+  const info = await db.run(
+    `INSERT INTO image_carousels (
+       deck_key, date, location_id, media_type, content_type, sign_or_number,
+       language, format, template_theme, title, caption, hashtags,
+       slide_count, slides_json, file_paths_json, content_hash, approval_status, brand_group_id, category_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?)`,
+    [
       deckKey,
       params.date,
       loc.id,
@@ -1375,8 +1371,9 @@ export async function generateCarouselOrImageDeck(
       JSON.stringify(filePaths),
       contentHash,
       params.brandGroupId ?? null,
-      params.categoryId ?? null
-    );
+      params.categoryId ?? null,
+    ]
+  );
 
   return {
     id: Number(info.lastInsertRowid),
@@ -1403,10 +1400,10 @@ export async function generateCarouselOrImageDeck(
   };
 }
 
-export function listCarouselDecks(
-  db: Database.Database,
+export async function listCarouselDecks(
+  db: AppDb,
   limitOrFilters?: number | { date?: string; language?: string; contentType?: string; limit?: number }
-): GeneratedCarouselDeck[] {
+): Promise<GeneratedCarouselDeck[]> {
   const filters = typeof limitOrFilters === 'number' ? { limit: limitOrFilters } : limitOrFilters;
   const where: string[] = [];
   const args: unknown[] = [];
@@ -1424,7 +1421,7 @@ export function listCarouselDecks(
   }
   const limit = Math.max(1, Math.min(200, filters?.limit || 40));
   const sql = `SELECT * FROM image_carousels ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`;
-  const rows = db.prepare(sql).all(...args, limit) as Array<{
+  const rows = await db.all<{
     id: number;
     deck_key: string;
     date: string;
@@ -1444,7 +1441,7 @@ export function listCarouselDecks(
     content_hash: string;
     approval_status: 'pending_review' | 'approved' | 'rejected';
     created_at: string;
-  }>;
+  }>(sql, [...args, limit]);
 
   return rows.map((r) => ({
     id: r.id,
@@ -1469,10 +1466,11 @@ export function listCarouselDecks(
   }));
 }
 
-export function getCarouselSlidePath(db: Database.Database, deckKey: string, slideIndex: number): string | null {
-  const row = db
-    .prepare(`SELECT file_paths_json FROM image_carousels WHERE deck_key = ?`)
-    .get(deckKey) as { file_paths_json: string } | undefined;
+export async function getCarouselSlidePath(db: AppDb, deckKey: string, slideIndex: number): Promise<string | null> {
+  const row = await db.get<{ file_paths_json: string }>(
+    `SELECT file_paths_json FROM image_carousels WHERE deck_key = ?`,
+    [deckKey]
+  );
   if (!row) return null;
   const files = JSON.parse(row.file_paths_json || '[]') as string[];
   const idx = Math.max(0, slideIndex - 1);
@@ -1482,7 +1480,7 @@ export function getCarouselSlidePath(db: Database.Database, deckKey: string, sli
 }
 
 export async function generateDailyCarouselBatch(
-  db: Database.Database,
+  db: AppDb,
   params: {
     date: string;
     locationId?: string;
@@ -1515,7 +1513,7 @@ export async function generateDailyCarouselBatch(
   }
   const identity =
     params.brandIdentity ||
-    (params.brandGroupId ? getBrandIdentityForGroup(db, params.brandGroupId) : resolveBrandIdentity(null));
+    (params.brandGroupId ? await getBrandIdentityForGroup(db, params.brandGroupId) : resolveBrandIdentity(null));
   const fallbackThemeId =
     params.allowedTemplateIds && params.allowedTemplateIds.length > 0
       ? (params.allowedTemplateIds[0] as CarouselThemeId)

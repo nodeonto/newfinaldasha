@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import type { SocialPlatform } from '../engines/social_publisher';
 
 export type PublishMode = 'live' | 'dry_run' | 'simulation';
@@ -145,8 +145,8 @@ export function createCorrelationId(prefix = 'pub'): string {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
 }
 
-export function startPublishAttempt(
-  db: Database.Database,
+export async function startPublishAttempt(
+  db: AppDb,
   params: {
     correlationId?: string;
     runId?: string | null;
@@ -167,38 +167,35 @@ export function startPublishAttempt(
     caption: string;
     retryNumber?: number;
   }
-): { attemptId: number; correlationId: string } {
+): Promise<{ attemptId: number; correlationId: string }> {
   const correlationId = params.correlationId || createCorrelationId(params.mode === 'simulation' ? 'sim' : 'pub');
   const captionPreview = params.caption.replace(/\s+/g, ' ').trim().slice(0, 220);
 
-  const info = db
-    .prepare(
-      `INSERT INTO publish_attempts (
-         correlation_id, run_id, mode, queue_id, job_id, account_id, account_label, account_handle,
-         platform, media_type, content_type, language, template_id, deity_key, content_hash,
-         title, caption_preview, status, retry_number
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?)`
-    )
-    .run(
-      correlationId,
-      params.runId ?? null,
-      params.mode,
-      params.queueId ?? null,
-      params.jobId,
-      params.accountId ?? null,
-      params.accountLabel,
-      params.accountHandle || '',
-      params.platform,
-      params.mediaType,
-      params.contentType,
-      params.language,
-      params.templateId || '',
-      params.deityKey || '',
-      params.contentHash || '',
-      params.title.slice(0, 180),
-      captionPreview,
-      params.retryNumber ?? 0
-    );
+  const info = await db.run(
+    `INSERT INTO publish_attempts (
+       correlation_id, run_id, mode, queue_id, job_id, account_id, account_label, account_handle,
+       platform, media_type, content_type, language, template_id, deity_key, content_hash,
+       title, caption_preview, status, retry_number
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?)`,
+    correlationId,
+    params.runId ?? null,
+    params.mode,
+    params.queueId ?? null,
+    params.jobId,
+    params.accountId ?? null,
+    params.accountLabel,
+    params.accountHandle || '',
+    params.platform,
+    params.mediaType,
+    params.contentType,
+    params.language,
+    params.templateId || '',
+    params.deityKey || '',
+    params.contentHash || '',
+    params.title.slice(0, 180),
+    captionPreview,
+    params.retryNumber ?? 0
+  );
 
   const attemptId = Number(info.lastInsertRowid);
   publishAuditEvents.emit('event', {
@@ -216,8 +213,8 @@ export function startPublishAttempt(
   return { attemptId, correlationId };
 }
 
-export function recordPublishStep(
-  db: Database.Database,
+export async function recordPublishStep(
+  db: AppDb,
   params: {
     attemptId: number;
     correlationId: string;
@@ -228,14 +225,13 @@ export function recordPublishStep(
     details?: Record<string, unknown>;
     latencyMs?: number;
   }
-): void {
+): Promise<void> {
   const safeDetails = sanitizeDetailsObject(params.details);
   const latency = Math.max(0, Math.round(params.latencyMs ?? 0));
-  db.prepare(
+  await db.run(
     `INSERT INTO publish_step_events (
        attempt_id, correlation_id, step_name, step_status, message, details_json, latency_ms
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     params.attemptId,
     params.correlationId,
     params.stepName,
@@ -257,8 +253,8 @@ export function recordPublishStep(
   } satisfies PublishAuditStreamEvent);
 }
 
-export function completePublishAttempt(
-  db: Database.Database,
+export async function completePublishAttempt(
+  db: AppDb,
   params: {
     attemptId: number;
     correlationId: string;
@@ -279,8 +275,8 @@ export function completePublishAttempt(
     errorMessage?: string | null;
     nextRetryAt?: string | null;
   }
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.run(
     `UPDATE publish_attempts SET
        status = ?,
        similarity_score = COALESCE(?, similarity_score),
@@ -296,8 +292,7 @@ export function completePublishAttempt(
        error_message = ?,
        next_retry_at = ?,
        completed_at = datetime('now')
-     WHERE id = ?`
-  ).run(
+     WHERE id = ?`,
     params.status,
     params.similarityScore ?? null,
     sanitizeEndpointUrl(params.apiEndpoint || ''),
@@ -554,8 +549,8 @@ export function computeTextSimilarityScore(textA: string, textB: string): number
   return union === 0 ? 0 : Math.round((intersection / union) * 1000) / 1000;
 }
 
-export function checkCrossAccountDuplicateRisk(
-  db: Database.Database,
+export async function checkCrossAccountDuplicateRisk(
+  db: AppDb,
   params: {
     accountId: number | null;
     platform: SocialPlatform;
@@ -565,12 +560,12 @@ export function checkCrossAccountDuplicateRisk(
     warnThreshold?: number;
     extraRecentItems?: Array<{ accountId: number | null; contentHash: string; caption: string; accountLabel: string }>;
   }
-): {
+): Promise<{
   exactDuplicate: boolean;
   maxSimilarity: number;
   matchedAccountLabel: string | null;
   reason: string | null;
-} {
+}> {
   const threshold = params.warnThreshold ?? 0.72;
   const lookback = params.lookbackDays ?? 30;
   const sinceIso = new Date(Date.now() - lookback * 86400000).toISOString();
@@ -579,23 +574,28 @@ export function checkCrossAccountDuplicateRisk(
   let maxSimilarity = 0;
   let matchedAccountLabel: string | null = null;
 
-  const dbRows = db
-    .prepare(
-      `SELECT q.account_id, q.content_hash, q.caption, COALESCE(p.account_label, q.platform) AS account_label
-       FROM social_publish_queue q
-       LEFT JOIN social_account_profiles p ON p.id = q.account_id
-       WHERE q.status IN ('PUBLISHED', 'SCHEDULED', 'UPLOADING')
-         AND q.created_at >= ?
-         AND (? IS NULL OR q.account_id != ?)
-       ORDER BY q.id DESC
-       LIMIT 150`
-    )
-    .all(sinceIso, params.accountId, params.accountId) as Array<{
+  const accountClause = params.accountId != null ? 'AND q.account_id != ?' : '';
+  const queryParams: unknown[] = [sinceIso];
+  if (params.accountId != null) {
+    queryParams.push(params.accountId);
+  }
+
+  const dbRows = await db.all<{
     account_id: number | null;
     content_hash: string;
     caption: string;
     account_label: string;
-  }>;
+  }>(
+    `SELECT q.account_id, q.content_hash, q.caption, COALESCE(p.account_label, q.platform) AS account_label
+     FROM social_publish_queue q
+     LEFT JOIN social_account_profiles p ON p.id = q.account_id
+     WHERE q.status IN ('PUBLISHED', 'SCHEDULED', 'UPLOADING')
+       AND q.created_at >= ?
+       ${accountClause}
+     ORDER BY q.id DESC
+     LIMIT 150`,
+    ...queryParams
+  );
 
   const candidates = [
     ...dbRows.map((r) => ({
@@ -652,7 +652,7 @@ export interface AttemptFilterParams {
   limit?: number;
 }
 
-export function listPublishAttempts(db: Database.Database, filters: AttemptFilterParams = {}) {
+export async function listPublishAttempts(db: AppDb, filters: AttemptFilterParams = {}) {
   const where: string[] = [];
   const args: unknown[] = [];
 
@@ -693,10 +693,10 @@ export function listPublishAttempts(db: Database.Database, filters: AttemptFilte
     LIMIT ?
   `;
   const limit = Math.min(500, Math.max(10, filters.limit ?? 150));
-  const rows = db.prepare(sql).all(...args, limit) as PublishAttemptRow[];
+  const rows = await db.all<PublishAttemptRow>(sql, ...args, limit);
 
-  const summary = db
-    .prepare(
+  const summary =
+    (await db.get<Record<string, number | null>>(
       `SELECT
          COUNT(*) AS total,
          SUM(CASE WHEN status = 'PUBLISHED' THEN 1 ELSE 0 END) AS published,
@@ -706,35 +706,37 @@ export function listPublishAttempts(db: Database.Database, filters: AttemptFilte
          SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed,
          SUM(CASE WHEN status = 'POLICY_STOPPED' THEN 1 ELSE 0 END) AS policyStopped
        FROM publish_attempts
-       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`
-    )
-    .get(...args) as Record<string, number | null>;
+       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`,
+      ...args
+    )) || {};
 
   return {
     attempts: rows,
     summary: {
-      total: summary.total || 0,
-      published: summary.published || 0,
-      simulatedOk: summary.simulatedOk || 0,
-      skipped: summary.skipped || 0,
-      retrying: summary.retrying || 0,
-      failed: summary.failed || 0,
-      policyStopped: summary.policyStopped || 0,
+      total: Number(summary.total || 0),
+      published: Number(summary.published || 0),
+      simulatedOk: Number(summary.simulatedOk || 0),
+      skipped: Number(summary.skipped || 0),
+      retrying: Number(summary.retrying || 0),
+      failed: Number(summary.failed || 0),
+      policyStopped: Number(summary.policyStopped || 0),
     },
   };
 }
 
-export function getAttemptWithSteps(db: Database.Database, attemptId: number): {
+export async function getAttemptWithSteps(
+  db: AppDb,
+  attemptId: number
+): Promise<{
   attempt: PublishAttemptRow;
   steps: PublishStepEventRow[];
-} | null {
-  const attempt = db.prepare(`SELECT * FROM publish_attempts WHERE id = ?`).get(attemptId) as
-    | PublishAttemptRow
-    | undefined;
+} | null> {
+  const attempt = await db.get<PublishAttemptRow>(`SELECT * FROM publish_attempts WHERE id = ?`, attemptId);
   if (!attempt) return null;
-  const steps = db
-    .prepare(`SELECT * FROM publish_step_events WHERE attempt_id = ? ORDER BY id ASC`)
-    .all(attemptId) as PublishStepEventRow[];
+  const steps = await db.all<PublishStepEventRow>(
+    `SELECT * FROM publish_step_events WHERE attempt_id = ? ORDER BY id ASC`,
+    attemptId
+  );
   return { attempt, steps };
 }
 
@@ -747,8 +749,8 @@ function escapeCsvCell(value: unknown): string {
   return `"${str.replace(/"/g, '""')}"`;
 }
 
-export function exportPublishAttemptsCsv(db: Database.Database, filters: AttemptFilterParams = {}): string {
-  const { attempts } = listPublishAttempts(db, { ...filters, limit: 500 });
+export async function exportPublishAttemptsCsv(db: AppDb, filters: AttemptFilterParams = {}): Promise<string> {
+  const { attempts } = await listPublishAttempts(db, { ...filters, limit: 500 });
   const headers = [
     'id',
     'created_at',
@@ -784,17 +786,22 @@ export function exportPublishAttemptsCsv(db: Database.Database, filters: Attempt
   return lines.join('\n');
 }
 
-export function pruneOldAuditLogs(db: Database.Database, retentionDays = 45): {
+export async function pruneOldAuditLogs(
+  db: AppDb,
+  retentionDays = 45
+): Promise<{
   deletedAttempts: number;
   deletedLegacyLogs: number;
-} {
+}> {
   const safeDays = Math.max(7, Math.min(365, Math.round(retentionDays)));
-  const attInfo = db
-    .prepare(`DELETE FROM publish_attempts WHERE created_at < datetime('now', ?)`)
-    .run(`-${safeDays} days`);
-  const legInfo = db
-    .prepare(`DELETE FROM automation_logs WHERE created_at < datetime('now', ?)`)
-    .run(`-${safeDays} days`);
+  const attInfo = await db.run(
+    `DELETE FROM publish_attempts WHERE created_at < datetime('now', ?)`,
+    `-${safeDays} days`
+  );
+  const legInfo = await db.run(
+    `DELETE FROM automation_logs WHERE created_at < datetime('now', ?)`,
+    `-${safeDays} days`
+  );
   return {
     deletedAttempts: attInfo.changes,
     deletedLegacyLogs: legInfo.changes,

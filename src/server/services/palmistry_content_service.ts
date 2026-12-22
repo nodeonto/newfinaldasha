@@ -1,10 +1,11 @@
-import type Database from 'better-sqlite3';
-import { getDb } from '../db/database';
+import type { AppDb } from '../db/app_db';
+import { getAppDb } from '../db/database';
 import { ensurePalmistryBrandAndBaseDesigns, seedBrandExpansionPacks } from '../db/brandExpansionSeed';
 import { buildBrandHashtags, resolveBrandIdentity, type BrandIdentity } from '../../shared/brandIsolation';
 import type { PalmDiagramRenderSpec } from '../../shared/palmDiagramSvg';
 import type { VideoSlideSpec } from '../engines/video_engine';
 import { appendFullDisclaimer } from '../../shared/legalDisclaimer';
+import { hashNormalizedText } from '../engines/uniqueness_engine';
 
 export interface PalmistryDbRow {
   id: number;
@@ -54,26 +55,30 @@ export interface PalmistryContentPackage {
   singleImageSlide: PalmistrySlidePlan;
 }
 
-function ensurePalmistrySeeded(brandGroupId?: number | null, callerDb?: Database.Database | null): { db: Database.Database; brandId: number } {
-  const db = callerDb || getDb();
-  const resolvedId = brandGroupId && brandGroupId > 0 ? brandGroupId : ensurePalmistryBrandAndBaseDesigns(db);
-  const count = (
-    db.prepare(`SELECT COUNT(*) AS c FROM palmistry_entries WHERE brand_group_id = ? AND is_active = 1`).get(resolvedId) as { c: number }
-  ).c;
-  if (count === 0) {
-    seedBrandExpansionPacks(db, { brandGroupId: resolvedId });
+async function ensurePalmistrySeeded(
+  brandGroupId?: number | null,
+  callerDb?: AppDb | null
+): Promise<{ db: AppDb; brandId: number }> {
+  const db = callerDb || getAppDb();
+  const resolvedId = brandGroupId && brandGroupId > 0 ? brandGroupId : await ensurePalmistryBrandAndBaseDesigns(db);
+  const countRow = await db.get<{ c: number }>(
+    `SELECT COUNT(*) AS c FROM palmistry_entries WHERE brand_group_id = ? AND is_active = 1`,
+    [resolvedId]
+  );
+  if ((countRow?.c ?? 0) === 0) {
+    await seedBrandExpansionPacks(db, { brandGroupId: resolvedId });
   }
   return { db, brandId: resolvedId };
 }
 
-export function selectPalmistryEntry(params: {
-  db?: Database.Database | null;
+export async function selectPalmistryEntry(params: {
+  db?: AppDb | null;
   brandGroupId?: number | null;
   language: 'en' | 'hi';
   signOrNumber?: string | null;
   markUsed?: boolean;
-}): PalmistryDbRow {
-  const { db, brandId } = ensurePalmistrySeeded(params.brandGroupId, params.db);
+}): Promise<PalmistryDbRow> {
+  const { db, brandId } = await ensurePalmistrySeeded(params.brandGroupId, params.db);
   const rawHint = (params.signOrNumber || '').trim().toLowerCase();
 
   let row: PalmistryDbRow | undefined;
@@ -82,33 +87,30 @@ export function selectPalmistryEntry(params: {
   if (rawHint && rawHint !== 'auto' && rawHint !== 'palm-auto') {
     const clean = rawHint.replace(/^palm-/, '');
     if (['lines', 'mounts', 'marks', 'digits', 'shapes_nails', 'dual_combos'].includes(clean)) {
-      row = db
-        .prepare(
-          `SELECT * FROM palmistry_entries
-           WHERE brand_group_id = ? AND language = ? AND pillar = ? AND is_active = 1
-           ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, id ASC LIMIT 1`
-        )
-        .get(brandId, params.language, clean) as PalmistryDbRow | undefined;
+      row = await db.get<PalmistryDbRow>(
+        `SELECT * FROM palmistry_entries
+         WHERE brand_group_id = ? AND language = ? AND pillar = ? AND is_active = 1
+         ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, id ASC LIMIT 1`,
+        [brandId, params.language, clean]
+      );
     } else {
-      row = db
-        .prepare(
-          `SELECT * FROM palmistry_entries
-           WHERE brand_group_id = ? AND language = ? AND is_active = 1
-             AND (palm_feature_key = ? OR mark_key = ? OR target_mount_key = ? OR LOWER(entry_key) LIKE ?)
-           ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, id ASC LIMIT 1`
-        )
-        .get(brandId, params.language, clean, clean, clean, `%${clean}%`) as PalmistryDbRow | undefined;
+      row = await db.get<PalmistryDbRow>(
+        `SELECT * FROM palmistry_entries
+         WHERE brand_group_id = ? AND language = ? AND is_active = 1
+           AND (palm_feature_key = ? OR mark_key = ? OR target_mount_key = ? OR LOWER(entry_key) LIKE ?)
+         ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, id ASC LIMIT 1`,
+        [brandId, params.language, clean, clean, clean, `%${clean}%`]
+      );
     }
   }
 
   if (!row) {
-    row = db
-      .prepare(
-        `SELECT * FROM palmistry_entries
-         WHERE brand_group_id = ? AND language = ? AND is_active = 1
-         ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, RANDOM() LIMIT 1`
-      )
-      .get(brandId, params.language) as PalmistryDbRow | undefined;
+    row = await db.get<PalmistryDbRow>(
+      `SELECT * FROM palmistry_entries
+       WHERE brand_group_id = ? AND language = ? AND is_active = 1
+       ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, RANDOM() LIMIT 1`,
+      [brandId, params.language]
+    );
   }
 
   if (!row) {
@@ -116,51 +118,59 @@ export function selectPalmistryEntry(params: {
   }
 
   if (params.markUsed !== false) {
-    db.prepare(`UPDATE palmistry_entries SET last_used_at = datetime('now') WHERE id = ?`).run(row.id);
+    await db.run(`UPDATE palmistry_entries SET last_used_at = datetime('now') WHERE id = ?`, [row.id]);
   }
   return row;
 }
 
-export function selectPalmistryHook(params: {
-  db?: Database.Database | null;
+export async function selectPalmistryHook(params: {
+  db?: AppDb | null;
   brandGroupId?: number | null;
   language: 'en' | 'hi';
   pillar: string;
   featureKey: string;
   claimHook?: boolean;
-}): string {
-  const { db, brandId } = ensurePalmistrySeeded(params.brandGroupId, params.db);
+}): Promise<string> {
+  const { db, brandId } = await ensurePalmistrySeeded(params.brandGroupId, params.db);
   const compoundTag = `${params.pillar}&${params.featureKey}`;
 
-  let hook = db
-    .prepare(
-      `SELECT id, text FROM phrases
-       WHERE brand_group_id = ? AND language = ? AND category = 'opening_hook' AND is_active = 1
-         AND tags LIKE ?
-       ORDER BY RANDOM() LIMIT 1`
-    )
-    .get(brandId, params.language, `%${compoundTag}%`) as { id: number; text: string } | undefined;
+  const pickHook = async (tagFilter: string | null): Promise<{ id: number; text: string } | undefined> => {
+    const baseSql = tagFilter
+      ? `SELECT p.id, p.text
+         FROM phrases p
+         LEFT JOIN (
+           SELECT phrase_id, MAX(used_at) AS last_used_at
+           FROM phrase_history
+           WHERE brand_group_id = ?
+           GROUP BY phrase_id
+         ) h ON h.phrase_id = p.id
+         WHERE p.brand_group_id = ? AND p.language = ? AND p.category = 'opening_hook' AND p.is_active = 1
+           AND CAST(p.tags AS TEXT) LIKE ?
+         ORDER BY
+           CASE WHEN h.last_used_at IS NULL OR (julianday('now') - julianday(h.last_used_at)) >= p.cooldown_days THEN 0 ELSE 1 END ASC,
+           COALESCE(h.last_used_at, '1970-01-01') ASC,
+           RANDOM()
+         LIMIT 1`
+      : `SELECT p.id, p.text
+         FROM phrases p
+         LEFT JOIN (
+           SELECT phrase_id, MAX(used_at) AS last_used_at
+           FROM phrase_history
+           WHERE brand_group_id = ?
+           GROUP BY phrase_id
+         ) h ON h.phrase_id = p.id
+         WHERE p.brand_group_id = ? AND p.language = ? AND p.category = 'opening_hook' AND p.is_active = 1
+         ORDER BY
+           CASE WHEN h.last_used_at IS NULL OR (julianday('now') - julianday(h.last_used_at)) >= p.cooldown_days THEN 0 ELSE 1 END ASC,
+           COALESCE(h.last_used_at, '1970-01-01') ASC,
+           RANDOM()
+         LIMIT 1`;
+    return tagFilter
+      ? db.get<{ id: number; text: string }>(baseSql, [brandId, brandId, params.language, `%${tagFilter}%`])
+      : db.get<{ id: number; text: string }>(baseSql, [brandId, brandId, params.language]);
+  };
 
-  if (!hook) {
-    hook = db
-      .prepare(
-        `SELECT id, text FROM phrases
-         WHERE brand_group_id = ? AND language = ? AND category = 'opening_hook' AND is_active = 1
-           AND tags LIKE ?
-         ORDER BY RANDOM() LIMIT 1`
-      )
-      .get(brandId, params.language, `%${params.pillar}%`) as { id: number; text: string } | undefined;
-  }
-
-  if (!hook) {
-    hook = db
-      .prepare(
-        `SELECT id, text FROM phrases
-         WHERE brand_group_id = ? AND language = ? AND category = 'opening_hook' AND is_active = 1
-         ORDER BY RANDOM() LIMIT 1`
-      )
-      .get(brandId, params.language) as { id: number; text: string } | undefined;
-  }
+  const hook = (await pickHook(compoundTag)) || (await pickHook(params.pillar)) || (await pickHook(null));
 
   const text =
     hook?.text ||
@@ -169,25 +179,26 @@ export function selectPalmistryHook(params: {
       : `Open your palm and look closely at this classic Samudrika clue.`);
 
   if (hook?.id && params.claimHook) {
-    db.prepare(
-      `INSERT INTO phrase_history (phrase_id, used_date, content_type, sign_or_number, language, brand_group_id)
-       VALUES (?, date('now'), 'palmistry', ?, ?, ?)`
-    ).run(hook.id, params.featureKey, params.language, brandId);
+    await db.run(
+      `INSERT INTO phrase_history (phrase_id, phrase_hash, content_id, platform, used_at, brand_group_id)
+       VALUES (?, ?, NULL, 'palmistry', datetime('now'), ?)`,
+      [hook.id, hashNormalizedText(text), brandId]
+    );
   }
   return text;
 }
 
-export function buildPalmistryContentPackage(params: {
-  db?: Database.Database | null;
+export async function buildPalmistryContentPackage(params: {
+  db?: AppDb | null;
   brandGroupId?: number | null;
   language: 'en' | 'hi';
   signOrNumber?: string | null;
   brandIdentity?: BrandIdentity;
   claimHook?: boolean;
   markEntryUsed?: boolean;
-}): PalmistryContentPackage {
+}): Promise<PalmistryContentPackage> {
   const isHi = params.language === 'hi';
-  const entry = selectPalmistryEntry({
+  const entry = await selectPalmistryEntry({
     db: params.db,
     brandGroupId: params.brandGroupId,
     language: params.language,
@@ -205,7 +216,7 @@ export function buildPalmistryContentPackage(params: {
       hashtagBase: '#HandSecrets',
     });
 
-  const hookText = selectPalmistryHook({
+  const hookText = await selectPalmistryHook({
     db: params.db,
     brandGroupId: entry.brand_group_id,
     language: params.language,
@@ -432,8 +443,8 @@ export function buildPalmistryContentPackage(params: {
  * and video_engine. Every slide carries broadcastMeta.palmDiagram so the exact hand point
  * being narrated is highlighted cleanly on screen.
  */
-export function buildPalmistryVideoSlides(
-  db: Database.Database | null | undefined,
+export async function buildPalmistryVideoSlides(
+  db: AppDb | null | undefined,
   params: {
     brandGroupId?: number | null;
     identity: BrandIdentity;
@@ -445,7 +456,7 @@ export function buildPalmistryVideoSlides(
   }
 ) {
   const isHi = params.language === 'hi';
-  const pkg = buildPalmistryContentPackage({
+  const pkg = await buildPalmistryContentPackage({
     db,
     brandGroupId: params.brandGroupId,
     language: params.language,
@@ -572,8 +583,8 @@ export function resolveDefaultPalmDiagramForTemplate(
   };
 }
 
-export function buildPalmistryCarouselDeckData(
-  db: Database.Database | null | undefined,
+export async function buildPalmistryCarouselDeckData(
+  db: AppDb | null | undefined,
   params: {
     brandGroupId?: number | null;
     brandIdentity?: BrandIdentity | null;
@@ -599,7 +610,7 @@ export function buildPalmistryCarouselDeckData(
       hashtagBase: '#HandSecrets',
     });
 
-  const pkg = buildPalmistryContentPackage({
+  const pkg = await buildPalmistryContentPackage({
     db,
     brandGroupId: params.brandGroupId,
     language: langKey,

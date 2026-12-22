@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import type { BrandIdentity } from '../../shared/brandIsolation';
 import type { BroadcastPanchangRow, BroadcastReelMeta } from '../../shared/videoDesignSystem';
 import type { SocialFormat, SocialSlideSpec } from '../engines/social_carousel_composer';
@@ -81,58 +81,65 @@ function interpolatePlaceholders(template: string, vars: Record<string, string>)
   return template.replace(/\{([A-Z_]+)\}/g, (_match, key: string) => vars[key] ?? '');
 }
 
-function recordClaimedHook(
-  db: Database.Database,
+async function recordClaimedHook(
+  db: AppDb,
   phraseId: number | null | undefined,
   text: string,
   date: string,
   brandGroupId: number | null | undefined
-): void {
+): Promise<void> {
   if (!phraseId) return;
-  db.prepare(
+  await db.run(
     `INSERT INTO phrase_history (phrase_id, phrase_hash, content_id, platform, used_at, brand_group_id)
-     VALUES (?, ?, NULL, 'video', ?, ?)`
-  ).run(phraseId, hashNormalizedText(text), `${date}T05:00:00.000Z`, brandGroupId ?? null);
+     VALUES (?, ?, NULL, 'video', ?, ?)`,
+    phraseId,
+    hashNormalizedText(text),
+    `${date}T05:00:00.000Z`,
+    brandGroupId ?? null
+  );
 }
 
-function selectDoshEntry(
-  db: Database.Database,
+async function selectDoshEntry(
+  db: AppDb,
   brandGroupId: number | null | undefined,
   signOrFilter?: string
-): DoshUpayEntryRow {
+): Promise<DoshUpayEntryRow> {
   const filter = (signOrFilter || '').trim().toLowerCase();
+  const brandClause = brandGroupId != null ? 'AND (brand_group_id = ? OR brand_group_id IS NULL)' : '';
+  const brandParams = brandGroupId != null ? [brandGroupId] : [];
   let row: DoshUpayEntryRow | undefined;
 
   if (filter && filter !== 'auto' && filter !== 'dosh-auto') {
     const cleanCat = filter.replace(/^dosh-/, '').replace(/-/g, '_');
-    row = db
-      .prepare(
-        `SELECT * FROM dosh_upay_entries
-         WHERE is_active = 1
-           AND (? IS NULL OR brand_group_id = ? OR brand_group_id IS NULL)
-           AND (LOWER(entry_key) = ? OR LOWER(category) LIKE ? OR LOWER(discipline) = ?)
-         ORDER BY
-           CASE WHEN last_used_at IS NULL OR (julianday('now') - julianday(last_used_at)) >= cooldown_days THEN 0 ELSE 1 END ASC,
-           COALESCE(last_used_at, '1970-01-01') ASC,
-           id ASC
-         LIMIT 1`
-      )
-      .get(brandGroupId ?? null, brandGroupId ?? null, filter, `%${cleanCat}%`, cleanCat) as DoshUpayEntryRow | undefined;
+    row = await db.get<DoshUpayEntryRow>(
+      `SELECT * FROM dosh_upay_entries
+       WHERE is_active = 1
+         ${brandClause}
+         AND (LOWER(entry_key) = ? OR LOWER(category) LIKE ? OR LOWER(discipline) = ?)
+       ORDER BY
+         CASE WHEN last_used_at IS NULL OR (julianday('now') - julianday(last_used_at)) >= cooldown_days THEN 0 ELSE 1 END ASC,
+         COALESCE(last_used_at, '1970-01-01') ASC,
+         id ASC
+       LIMIT 1`,
+      ...brandParams,
+      filter,
+      `%${cleanCat}%`,
+      cleanCat
+    );
   }
 
   if (!row) {
-    row = db
-      .prepare(
-        `SELECT * FROM dosh_upay_entries
-         WHERE is_active = 1
-           AND (? IS NULL OR brand_group_id = ? OR brand_group_id IS NULL)
-         ORDER BY
-           CASE WHEN last_used_at IS NULL OR (julianday('now') - julianday(last_used_at)) >= cooldown_days THEN 0 ELSE 1 END ASC,
-           COALESCE(last_used_at, '1970-01-01') ASC,
-           id ASC
-         LIMIT 1`
-      )
-      .get(brandGroupId ?? null, brandGroupId ?? null) as DoshUpayEntryRow | undefined;
+    row = await db.get<DoshUpayEntryRow>(
+      `SELECT * FROM dosh_upay_entries
+       WHERE is_active = 1
+         ${brandClause}
+       ORDER BY
+         CASE WHEN last_used_at IS NULL OR (julianday('now') - julianday(last_used_at)) >= cooldown_days THEN 0 ELSE 1 END ASC,
+         COALESCE(last_used_at, '1970-01-01') ASC,
+         id ASC
+       LIMIT 1`,
+      ...brandParams
+    );
   }
 
   if (!row) {
@@ -141,52 +148,49 @@ function selectDoshEntry(
   return row;
 }
 
-function selectVastuEntry(
-  db: Database.Database,
+async function selectVastuEntry(
+  db: AppDb,
   brandGroupId: number | null | undefined,
   signOrFilter?: string
-): VastuRuleEntryRow {
+): Promise<VastuRuleEntryRow> {
   const filter = (signOrFilter || '').trim().toLowerCase();
+  const brandClause = brandGroupId != null ? 'AND (brand_group_id = ? OR brand_group_id IS NULL)' : '';
+  const brandParams = brandGroupId != null ? [brandGroupId] : [];
   let row: VastuRuleEntryRow | undefined;
 
   if (filter && filter !== 'auto' && filter !== 'vastu-auto') {
     const cleanZone = filter.replace(/^vastu-/, '').toUpperCase();
     const cleanCat = filter.replace(/^vastu-/, '').replace(/-/g, '_');
-    row = db
-      .prepare(
-        `SELECT * FROM vastu_rules_entries
-         WHERE is_active = 1
-           AND (? IS NULL OR brand_group_id = ? OR brand_group_id IS NULL)
-           AND (LOWER(entry_key) = ? OR UPPER(zone) = ? OR LOWER(category) LIKE ? OR LOWER(sub_topic) LIKE ?)
-         ORDER BY
-           CASE WHEN last_used_at IS NULL OR (julianday('now') - julianday(last_used_at)) >= cooldown_days THEN 0 ELSE 1 END ASC,
-           COALESCE(last_used_at, '1970-01-01') ASC,
-           id ASC
-         LIMIT 1`
-      )
-      .get(
-        brandGroupId ?? null,
-        brandGroupId ?? null,
-        filter,
-        cleanZone,
-        `%${cleanCat}%`,
-        `%${cleanCat}%`
-      ) as VastuRuleEntryRow | undefined;
+    row = await db.get<VastuRuleEntryRow>(
+      `SELECT * FROM vastu_rules_entries
+       WHERE is_active = 1
+         ${brandClause}
+         AND (LOWER(entry_key) = ? OR UPPER(zone) = ? OR LOWER(category) LIKE ? OR LOWER(sub_topic) LIKE ?)
+       ORDER BY
+         CASE WHEN last_used_at IS NULL OR (julianday('now') - julianday(last_used_at)) >= cooldown_days THEN 0 ELSE 1 END ASC,
+         COALESCE(last_used_at, '1970-01-01') ASC,
+         id ASC
+       LIMIT 1`,
+      ...brandParams,
+      filter,
+      cleanZone,
+      `%${cleanCat}%`,
+      `%${cleanCat}%`
+    );
   }
 
   if (!row) {
-    row = db
-      .prepare(
-        `SELECT * FROM vastu_rules_entries
-         WHERE is_active = 1
-           AND (? IS NULL OR brand_group_id = ? OR brand_group_id IS NULL)
-         ORDER BY
-           CASE WHEN last_used_at IS NULL OR (julianday('now') - julianday(last_used_at)) >= cooldown_days THEN 0 ELSE 1 END ASC,
-           COALESCE(last_used_at, '1970-01-01') ASC,
-           id ASC
-         LIMIT 1`
-      )
-      .get(brandGroupId ?? null, brandGroupId ?? null) as VastuRuleEntryRow | undefined;
+    row = await db.get<VastuRuleEntryRow>(
+      `SELECT * FROM vastu_rules_entries
+       WHERE is_active = 1
+         ${brandClause}
+       ORDER BY
+         CASE WHEN last_used_at IS NULL OR (julianday('now') - julianday(last_used_at)) >= cooldown_days THEN 0 ELSE 1 END ASC,
+         COALESCE(last_used_at, '1970-01-01') ASC,
+         id ASC
+       LIMIT 1`,
+      ...brandParams
+    );
   }
 
   if (!row) {
@@ -383,8 +387,8 @@ function buildDoshRemedyNarration(rem1: string, rem2: string, mantra: string, is
   return parts.join(' ');
 }
 
-export function buildDoshUpayVideoSlides(
-  db: Database.Database,
+export async function buildDoshUpayVideoSlides(
+  db: AppDb,
   params: {
     brandGroupId?: number | null;
     identity: BrandIdentity;
@@ -396,8 +400,8 @@ export function buildDoshUpayVideoSlides(
   }
 ) {
   const isHi = params.language === 'hi';
-  const entry = selectDoshEntry(db, params.brandGroupId, params.signOrNumber);
-  const pickedHook = selectUniquePhrase(db, {
+  const entry = await selectDoshEntry(db, params.brandGroupId, params.signOrNumber);
+  const pickedHook = await selectUniquePhrase(db, {
     language: params.language,
     category: 'opening_hook',
     seedHex: makeSeedHex(`du|${params.brandGroupId ?? 0}|${params.date}|${entry.entry_key}|${params.language}`),
@@ -418,8 +422,9 @@ export function buildDoshUpayVideoSlides(
   });
 
   if (params.claimHook) {
-    recordClaimedHook(db, pickedHook?.phrase?.id, hookText, params.date, params.brandGroupId);
-    db.prepare(`UPDATE dosh_upay_entries SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`).run(
+    await recordClaimedHook(db, pickedHook?.phrase?.id, hookText, params.date, params.brandGroupId);
+    await db.run(
+      `UPDATE dosh_upay_entries SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`,
       entry.id
     );
   }
@@ -544,8 +549,8 @@ export function buildDoshUpayVideoSlides(
   };
 }
 
-export function buildVastuVideoSlides(
-  db: Database.Database,
+export async function buildVastuVideoSlides(
+  db: AppDb,
   params: {
     brandGroupId?: number | null;
     identity: BrandIdentity;
@@ -557,8 +562,8 @@ export function buildVastuVideoSlides(
   }
 ) {
   const isHi = params.language === 'hi';
-  const entry = selectVastuEntry(db, params.brandGroupId, params.signOrNumber);
-  const pickedHook = selectUniquePhrase(db, {
+  const entry = await selectVastuEntry(db, params.brandGroupId, params.signOrNumber);
+  const pickedHook = await selectUniquePhrase(db, {
     language: params.language,
     category: 'opening_hook',
     seedHex: makeSeedHex(`vs|${params.brandGroupId ?? 0}|${params.date}|${entry.entry_key}|${params.language}`),
@@ -580,8 +585,9 @@ export function buildVastuVideoSlides(
   });
 
   if (params.claimHook) {
-    recordClaimedHook(db, pickedHook?.phrase?.id, hookText, params.date, params.brandGroupId);
-    db.prepare(`UPDATE vastu_rules_entries SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`).run(
+    await recordClaimedHook(db, pickedHook?.phrase?.id, hookText, params.date, params.brandGroupId);
+    await db.run(
+      `UPDATE vastu_rules_entries SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`,
       entry.id
     );
   }
@@ -693,8 +699,8 @@ export function buildVastuVideoSlides(
   };
 }
 
-export function buildDoshUpayCarouselDeckData(
-  db: Database.Database,
+export async function buildDoshUpayCarouselDeckData(
+  db: AppDb,
   params: {
     brandGroupId?: number | null;
     date: string;
@@ -709,8 +715,8 @@ export function buildDoshUpayCarouselDeckData(
 ) {
   const isHi = params.language !== 'en';
   const langKey: 'hi' | 'en' = isHi ? 'hi' : 'en';
-  const entry = selectDoshEntry(db, params.brandGroupId, params.signOrNumber);
-  const pickedHook = selectUniquePhrase(db, {
+  const entry = await selectDoshEntry(db, params.brandGroupId, params.signOrNumber);
+  const pickedHook = await selectUniquePhrase(db, {
     language: langKey,
     category: 'opening_hook',
     seedHex: makeSeedHex(`du_car|${params.brandGroupId ?? 0}|${params.date}|${entry.entry_key}|${langKey}`),
@@ -823,8 +829,11 @@ export function buildDoshUpayCarouselDeckData(
   });
 
   if (params.claimHook) {
-    recordClaimedHook(db, pickedHook?.phrase?.id, hookText, params.date, params.brandGroupId);
-    db.prepare(`UPDATE dosh_upay_entries SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`).run(entry.id);
+    await recordClaimedHook(db, pickedHook?.phrase?.id, hookText, params.date, params.brandGroupId);
+    await db.run(
+      `UPDATE dosh_upay_entries SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`,
+      entry.id
+    );
   }
 
   return {
@@ -837,8 +846,8 @@ export function buildDoshUpayCarouselDeckData(
   };
 }
 
-export function buildVastuCarouselDeckData(
-  db: Database.Database,
+export async function buildVastuCarouselDeckData(
+  db: AppDb,
   params: {
     brandGroupId?: number | null;
     date: string;
@@ -853,8 +862,8 @@ export function buildVastuCarouselDeckData(
 ) {
   const isHi = params.language !== 'en';
   const langKey: 'hi' | 'en' = isHi ? 'hi' : 'en';
-  const entry = selectVastuEntry(db, params.brandGroupId, params.signOrNumber);
-  const pickedHook = selectUniquePhrase(db, {
+  const entry = await selectVastuEntry(db, params.brandGroupId, params.signOrNumber);
+  const pickedHook = await selectUniquePhrase(db, {
     language: langKey,
     category: 'opening_hook',
     seedHex: makeSeedHex(`vs_car|${params.brandGroupId ?? 0}|${params.date}|${entry.entry_key}|${langKey}`),
@@ -954,8 +963,11 @@ export function buildVastuCarouselDeckData(
   }));
 
   if (params.claimHook) {
-    recordClaimedHook(db, pickedHook?.phrase?.id, hookText, params.date, params.brandGroupId);
-    db.prepare(`UPDATE vastu_rules_entries SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`).run(entry.id);
+    await recordClaimedHook(db, pickedHook?.phrase?.id, hookText, params.date, params.brandGroupId);
+    await db.run(
+      `UPDATE vastu_rules_entries SET last_used_at = datetime('now'), use_count = use_count + 1 WHERE id = ?`,
+      entry.id
+    );
   }
 
   return {

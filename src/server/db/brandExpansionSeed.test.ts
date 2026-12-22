@@ -4,20 +4,24 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
-import { initSchema, seedInitialData } from './database';
+import { createSqliteAppDb, type AppDb } from './app_db';
+import { ensureAllBrandsAndExpansionSeeded, initSchema, seedInitialData } from './database';
 import { resolveBrandExpansionSlug, seedBrandExpansionPacks } from './brandExpansionSeed';
 import { importBrandDesignPack } from '../services/brand_studio_service';
 
-function makeFreshTempDb() {
+async function makeFreshTempDb(): Promise<{ rawDb: Database.Database; db: AppDb; cleanup: () => void }> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dashamarg-exp-seed-'));
   const dbPath = path.join(dir, 'test.db');
-  const db = new Database(dbPath);
-  initSchema(db);
-  seedInitialData(db);
+  const rawDb = new Database(dbPath);
+  initSchema(rawDb);
+  seedInitialData(rawDb);
+  const db = createSqliteAppDb(rawDb);
+  await ensureAllBrandsAndExpansionSeeded(db);
   return {
+    rawDb,
     db,
     cleanup: () => {
-      db.close();
+      rawDb.close();
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -34,117 +38,128 @@ test('resolveBrandExpansionSlug maps all 6 brands strictly and ignores custom br
   assert.equal(resolveBrandExpansionSlug('Custom Mix', '["rashifal","panchang"]'), null);
 });
 
-test('seedBrandExpansionPacks seeds designs, hooks, and domain catalogs idempotently and restores all 372 designs', () => {
-  const { db, cleanup } = makeFreshTempDb();
+test('seedBrandExpansionPacks seeds designs, hooks, and domain catalogs idempotently and restores all 372 designs', async () => {
+  const { db, cleanup } = await makeFreshTempDb();
   try {
-    // initSchema now automatically bootstraps all 6 brands with categories, base 72 designs, and 300 expansion designs
-    const rfBrand = db.prepare(`SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_rashifal'`).get() as { id: number; category_id: number | null };
-    assert.ok(rfBrand?.id, 'Rashifal brand should be auto-seeded by initSchema');
+    const rfBrand = await db.get<{ id: number; category_id: number | null }>(
+      `SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_rashifal'`
+    );
+    assert.ok(rfBrand?.id, 'Rashifal brand should be auto-seeded');
     assert.ok(rfBrand?.category_id, 'Rashifal brand should have linked category_id');
 
-    const pnBrand = db.prepare(`SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_panchang'`).get() as { id: number; category_id: number | null };
-    assert.ok(pnBrand?.id, 'Panchang brand should be auto-seeded by initSchema');
+    const pnBrand = await db.get<{ id: number; category_id: number | null }>(
+      `SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_panchang'`
+    );
+    assert.ok(pnBrand?.id, 'Panchang brand should be auto-seeded');
     assert.ok(pnBrand?.category_id, 'Panchang brand should have linked category_id');
 
-    const nmBrand = db.prepare(`SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_numerology'`).get() as { id: number; category_id: number | null };
-    assert.ok(nmBrand?.id, 'Numerology brand should be auto-seeded by initSchema');
+    const nmBrand = await db.get<{ id: number; category_id: number | null }>(
+      `SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_numerology'`
+    );
+    assert.ok(nmBrand?.id, 'Numerology brand should be auto-seeded');
     assert.ok(nmBrand?.category_id, 'Numerology brand should have linked category_id');
 
-    const duBrand = db.prepare(`SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_dosh_upay'`).get() as { id: number; category_id: number | null };
-    assert.ok(duBrand?.id, 'Dosh & Upay brand should be auto-seeded by initSchema');
+    const duBrand = await db.get<{ id: number; category_id: number | null }>(
+      `SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_dosh_upay'`
+    );
+    assert.ok(duBrand?.id, 'Dosh & Upay brand should be auto-seeded');
     assert.ok(duBrand?.category_id, 'Dosh & Upay brand should have linked category_id');
 
-    const vsBrand = db.prepare(`SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_vastu'`).get() as { id: number; category_id: number | null };
-    assert.ok(vsBrand?.id, 'Vastu & Daily Life Rules brand should be auto-seeded by initSchema');
+    const vsBrand = await db.get<{ id: number; category_id: number | null }>(
+      `SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_vastu'`
+    );
+    assert.ok(vsBrand?.id, 'Vastu & Daily Life Rules brand should be auto-seeded');
     assert.ok(vsBrand?.category_id, 'Vastu & Daily Life Rules brand should have linked category_id');
 
-    const pmBrand = db.prepare(`SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_palmistry'`).get() as { id: number; category_id: number | null };
-    assert.ok(pmBrand?.id, 'Palmistry & Hand Secrets brand should be auto-seeded by initSchema');
+    const pmBrand = await db.get<{ id: number; category_id: number | null }>(
+      `SELECT id, category_id FROM brand_groups WHERE group_key = 'brand_palmistry'`
+    );
+    assert.ok(pmBrand?.id, 'Palmistry & Hand Secrets brand should be auto-seeded');
     assert.ok(pmBrand?.category_id, 'Palmistry & Hand Secrets brand should have linked category_id');
 
-    const countDesigns = (id: number, like: string) =>
-      (db.prepare(`SELECT COUNT(*) AS c FROM brand_designs WHERE brand_group_id = ? AND template_id LIKE ?`).get(id, like) as { c: number }).c;
-    const countAllActiveDesigns = (id: number) =>
-      (db.prepare(`SELECT COUNT(*) AS c FROM brand_designs WHERE brand_group_id = ? AND is_active = 1`).get(id) as { c: number }).c;
-    const countHooks = (id: number, lang: string) =>
-      (db.prepare(`SELECT COUNT(*) AS c FROM phrases WHERE brand_group_id = ? AND language = ? AND is_active = 1`).get(id, lang) as { c: number }).c;
-    const countDoshEntries = (disc: string) =>
-      (db.prepare(`SELECT COUNT(*) AS c FROM dosh_upay_entries WHERE brand_group_id = ? AND discipline = ? AND is_active = 1`).get(duBrand.id, disc) as { c: number }).c;
-    const countVastuEntries = (cat: string) =>
-      (db.prepare(`SELECT COUNT(*) AS c FROM vastu_rules_entries WHERE brand_group_id = ? AND category = ? AND is_active = 1`).get(vsBrand.id, cat) as { c: number }).c;
-    const countPalmistryEntries = (pillar: string) =>
-      (db.prepare(`SELECT COUNT(*) AS c FROM palmistry_entries WHERE brand_group_id = ? AND pillar = ? AND is_active = 1`).get(pmBrand.id, pillar) as { c: number }).c;
+    const countDesigns = async (id: number, like: string) =>
+      Number((await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM brand_designs WHERE brand_group_id = ? AND template_id LIKE ?`, id, like))?.c ?? 0);
+    const countAllActiveDesigns = async (id: number) =>
+      Number((await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM brand_designs WHERE brand_group_id = ? AND is_active = 1`, id))?.c ?? 0);
+    const countHooks = async (id: number, lang: string) =>
+      Number((await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM phrases WHERE brand_group_id = ? AND language = ? AND is_active = 1`, id, lang))?.c ?? 0);
+    const countDoshEntries = async (disc: string) =>
+      Number((await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM dosh_upay_entries WHERE brand_group_id = ? AND discipline = ? AND is_active = 1`, duBrand.id, disc))?.c ?? 0);
+    const countVastuEntries = async (cat: string) =>
+      Number((await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM vastu_rules_entries WHERE brand_group_id = ? AND category = ? AND is_active = 1`, vsBrand.id, cat))?.c ?? 0);
+    const countPalmistryEntries = async (pillar: string) =>
+      Number((await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM palmistry_entries WHERE brand_group_id = ? AND pillar = ? AND is_active = 1`, pmBrand.id, pillar))?.c ?? 0);
 
     // Verify all 6 brands receive all 372 active designs (72 base + 300 exclusive)
-    assert.equal(countAllActiveDesigns(rfBrand.id), 372);
-    assert.equal(countDesigns(rfBrand.id, 'rf_%'), 300);
-    assert.equal(countHooks(rfBrand.id, 'hi'), 300);
-    assert.equal(countHooks(rfBrand.id, 'en'), 300);
+    assert.equal(await countAllActiveDesigns(rfBrand.id), 372);
+    assert.equal(await countDesigns(rfBrand.id, 'rf_%'), 300);
+    assert.equal(await countHooks(rfBrand.id, 'hi'), 300);
+    assert.equal(await countHooks(rfBrand.id, 'en'), 300);
 
-    assert.equal(countAllActiveDesigns(pnBrand.id), 372);
-    assert.equal(countDesigns(pnBrand.id, 'pn_%'), 300);
-    assert.equal(countHooks(pnBrand.id, 'hi'), 300);
-    assert.equal(countHooks(pnBrand.id, 'en'), 300);
+    assert.equal(await countAllActiveDesigns(pnBrand.id), 372);
+    assert.equal(await countDesigns(pnBrand.id, 'pn_%'), 300);
+    assert.equal(await countHooks(pnBrand.id, 'hi'), 300);
+    assert.equal(await countHooks(pnBrand.id, 'en'), 300);
 
-    assert.equal(countAllActiveDesigns(nmBrand.id), 372);
-    assert.equal(countDesigns(nmBrand.id, 'nm_%'), 300);
-    assert.equal(countHooks(nmBrand.id, 'hi'), 300);
-    assert.equal(countHooks(nmBrand.id, 'en'), 300);
+    assert.equal(await countAllActiveDesigns(nmBrand.id), 372);
+    assert.equal(await countDesigns(nmBrand.id, 'nm_%'), 300);
+    assert.equal(await countHooks(nmBrand.id, 'hi'), 300);
+    assert.equal(await countHooks(nmBrand.id, 'en'), 300);
 
-    assert.equal(countAllActiveDesigns(duBrand.id), 372);
-    assert.equal(countDesigns(duBrand.id, 'du_%'), 300);
-    assert.equal(countDesigns(duBrand.id, 'vs_%'), 0);
-    assert.equal(countDesigns(duBrand.id, 'pm_%'), 0);
-    assert.equal(countHooks(duBrand.id, 'hi'), 1000);
-    assert.equal(countHooks(duBrand.id, 'en'), 1000);
-    assert.equal(countDoshEntries('astrology'), 900);
-    assert.equal(countDoshEntries('numerology'), 600);
+    assert.equal(await countAllActiveDesigns(duBrand.id), 372);
+    assert.equal(await countDesigns(duBrand.id, 'du_%'), 300);
+    assert.equal(await countDesigns(duBrand.id, 'vs_%'), 0);
+    assert.equal(await countDesigns(duBrand.id, 'pm_%'), 0);
+    assert.equal(await countHooks(duBrand.id, 'hi'), 1000);
+    assert.equal(await countHooks(duBrand.id, 'en'), 1000);
+    assert.equal(await countDoshEntries('astrology'), 900);
+    assert.equal(await countDoshEntries('numerology'), 600);
 
-    assert.equal(countAllActiveDesigns(vsBrand.id), 372);
-    assert.equal(countDesigns(vsBrand.id, 'vs_%'), 300);
-    assert.equal(countDesigns(vsBrand.id, 'du_%'), 0);
-    assert.equal(countDesigns(vsBrand.id, 'pm_%'), 0);
-    assert.equal(countHooks(vsBrand.id, 'hi'), 1000);
-    assert.equal(countHooks(vsBrand.id, 'en'), 1000);
-    assert.equal(countVastuEntries('zone_direction'), 360);
-    assert.equal(countVastuEntries('room_placement'), 640);
-    assert.equal(countVastuEntries('daily_life_habits'), 520);
+    assert.equal(await countAllActiveDesigns(vsBrand.id), 372);
+    assert.equal(await countDesigns(vsBrand.id, 'vs_%'), 300);
+    assert.equal(await countDesigns(vsBrand.id, 'du_%'), 0);
+    assert.equal(await countDesigns(vsBrand.id, 'pm_%'), 0);
+    assert.equal(await countHooks(vsBrand.id, 'hi'), 1000);
+    assert.equal(await countHooks(vsBrand.id, 'en'), 1000);
+    assert.equal(await countVastuEntries('zone_direction'), 360);
+    assert.equal(await countVastuEntries('room_placement'), 640);
+    assert.equal(await countVastuEntries('daily_life_habits'), 520);
 
-    assert.equal(countAllActiveDesigns(pmBrand.id), 300);
-    assert.equal(countDesigns(pmBrand.id, 'pm_%'), 300);
-    assert.equal(countDesigns(pmBrand.id, 'du_%'), 0);
-    assert.equal(countDesigns(pmBrand.id, 'vs_%'), 0);
-    assert.equal(countHooks(pmBrand.id, 'hi'), 1000);
-    assert.equal(countHooks(pmBrand.id, 'en'), 1000);
-    assert.equal(countPalmistryEntries('lines'), 420);
-    assert.equal(countPalmistryEntries('mounts'), 240);
-    assert.equal(countPalmistryEntries('marks'), 420);
-    assert.equal(countPalmistryEntries('digits'), 180);
-    assert.equal(countPalmistryEntries('shapes_nails'), 140);
-    assert.equal(countPalmistryEntries('dual_combos'), 120);
+    assert.equal(await countAllActiveDesigns(pmBrand.id), 300);
+    assert.equal(await countDesigns(pmBrand.id, 'pm_%'), 300);
+    assert.equal(await countDesigns(pmBrand.id, 'du_%'), 0);
+    assert.equal(await countDesigns(pmBrand.id, 'vs_%'), 0);
+    assert.equal(await countHooks(pmBrand.id, 'hi'), 1000);
+    assert.equal(await countHooks(pmBrand.id, 'en'), 1000);
+    assert.equal(await countPalmistryEntries('lines'), 420);
+    assert.equal(await countPalmistryEntries('mounts'), 240);
+    assert.equal(await countPalmistryEntries('marks'), 420);
+    assert.equal(await countPalmistryEntries('digits'), 180);
+    assert.equal(await countPalmistryEntries('shapes_nails'), 140);
+    assert.equal(await countPalmistryEntries('dual_combos'), 120);
 
     // Re-running seedBrandExpansionPacks on boot is an idempotent zero-insert no-op
-    const rerun = seedBrandExpansionPacks(db);
+    const rerun = await seedBrandExpansionPacks(db);
     assert.equal(rerun.designsInserted, 0);
     assert.equal(rerun.hooksInserted, 0);
     assert.equal(rerun.entriesInserted, 0);
 
     // Simulate clearing all Rashifal designs and restoring via all372 button
-    db.prepare(`DELETE FROM brand_designs WHERE brand_group_id = ?`).run(rfBrand.id);
-    const restored = importBrandDesignPack(db, rfBrand.id, 'all372');
+    await db.run(`DELETE FROM brand_designs WHERE brand_group_id = ?`, rfBrand.id);
+    const restored = await importBrandDesignPack(db, rfBrand.id, 'all372');
     assert.equal(restored.added, 372);
     assert.equal(restored.totalActive, 372);
-    assert.equal(countDesigns(rfBrand.id, 'rf_%'), 300);
-    assert.equal(countDesigns(rfBrand.id, 'pn_%'), 0);
-    assert.equal(countDesigns(rfBrand.id, 'nm_%'), 0);
+    assert.equal(await countDesigns(rfBrand.id, 'rf_%'), 300);
+    assert.equal(await countDesigns(rfBrand.id, 'pn_%'), 0);
+    assert.equal(await countDesigns(rfBrand.id, 'nm_%'), 0);
 
     // Restore expansion300 after clearing custom brand stays isolated at 0
-    const insertCustomBrand = db.prepare(`
+    const customInfo = await db.run(`
       INSERT INTO brand_groups (group_key, name, content_types_json, language_scope)
       VALUES ('b_cu', 'Knowledge Studio', '["knowledge"]', 'common')
     `);
-    const customId = Number(insertCustomBrand.run().lastInsertRowid);
-    const customExp = importBrandDesignPack(db, customId, 'expansion300');
+    const customId = Number(customInfo.lastInsertRowid);
+    const customExp = await importBrandDesignPack(db, customId, 'expansion300');
     assert.equal(customExp.added, 0);
     assert.equal(customExp.totalActive, 0);
   } finally {

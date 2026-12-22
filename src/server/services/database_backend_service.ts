@@ -1,6 +1,7 @@
-import type Database from 'better-sqlite3';
 import { Pool, type PoolConfig } from 'pg';
 import { closePgPool, isPostgresConfigured } from '../../db/index.ts';
+import { createSqliteAppDb, type AppDb } from '../db/app_db';
+import { getDb, initPostgresSchema, setActiveAppDbEngine } from '../db/database';
 
 export type DatabaseBackendMode = 'sqlite' | 'postgres';
 
@@ -29,7 +30,7 @@ export interface PostgresProbeResult {
 
 export interface EffectiveDatabaseStatus {
   selectedMode: DatabaseBackendMode;
-  activeAppDb: 'sqlite';
+  activeAppDb: DatabaseBackendMode;
   activeAppDbLabel: string;
   activeQueueDb: DatabaseBackendMode;
   activeQueueDbLabel: string;
@@ -120,11 +121,21 @@ function buildShortLivedPgConfig(): {
   };
 }
 
-export function getDatabaseBackendPreference(db: Database.Database): DatabaseBackendPreference {
+export function buildShortLivedPgConfigForMigration(): PoolConfig {
+  return {
+    ...buildShortLivedPgConfig().cfg,
+    connectionTimeoutMillis: 10_000,
+    idleTimeoutMillis: 5_000,
+  };
+}
+
+export async function getDatabaseBackendPreference(db?: AppDb): Promise<DatabaseBackendPreference> {
   try {
-    const row = db
-      .prepare('SELECT value, updated_at FROM app_settings WHERE key = ?')
-      .get(DATABASE_BACKEND_SETTING_KEY) as { value?: string; updated_at?: string } | undefined;
+    const targetDb = db || createSqliteAppDb(getDb());
+    const row = await targetDb.get<{ value?: string; updated_at?: string }>(
+      'SELECT value, updated_at FROM app_settings WHERE key = ?',
+      DATABASE_BACKEND_SETTING_KEY
+    );
 
     if (!row?.value) {
       return { mode: 'sqlite', updatedAt: null, updatedBy: null, source: 'default' };
@@ -252,11 +263,11 @@ export function resolveEffectiveDatabaseStatus(
   if (pgProbe.configured && pgProbe.ok && pgProbe.schemaReady) {
     return {
       selectedMode: 'postgres',
-      activeAppDb: 'sqlite',
-      activeAppDbLabel: 'Local SQLite (WAL)',
+      activeAppDb: 'postgres',
+      activeAppDbLabel: 'PostgreSQL (VPS · 30 tables)',
       activeQueueDb: 'postgres',
       activeQueueDbLabel: 'PostgreSQL (VPS · SKIP LOCKED)',
-      summaryLabel: 'PostgreSQL (VPS) Queue + Local SQLite App DB',
+      summaryLabel: 'PostgreSQL (VPS) — Unified App DB & Worker Queue',
       fallbackActive: false,
       fallbackReason: null,
     };
@@ -274,7 +285,7 @@ export function resolveEffectiveDatabaseStatus(
   return {
     selectedMode: 'postgres',
     activeAppDb: 'sqlite',
-    activeAppDbLabel: 'Local SQLite (WAL)',
+    activeAppDbLabel: 'Local SQLite (WAL · Fallback)',
     activeQueueDb: 'sqlite',
     activeQueueDbLabel: 'Local SQLite (WAL · Fallback)',
     summaryLabel: 'Fallback: Local SQLite (WAL)',
@@ -284,7 +295,7 @@ export function resolveEffectiveDatabaseStatus(
 }
 
 export async function setDatabaseBackendPreference(
-  db: Database.Database,
+  _db: AppDb,
   targetMode: DatabaseBackendMode,
   updatedBy: string
 ): Promise<{
@@ -296,9 +307,10 @@ export async function setDatabaseBackendPreference(
     throw new DatabaseSwitchError(400, 'Invalid database mode. Choose "sqlite" or "postgres".');
   }
 
-  // Verify SQLite is healthy before persisting any configuration change
+  // Always keep SQLite bootstrap store healthy & synchronized so both server and standalone worker know the active engine on restart
+  const sqliteBootstrap = createSqliteAppDb(getDb());
   try {
-    db.prepare('SELECT 1').get();
+    await sqliteBootstrap.get('SELECT 1 AS ok');
   } catch (err) {
     throw new DatabaseSwitchError(
       500,
@@ -338,13 +350,18 @@ export async function setDatabaseBackendPreference(
     updatedAt: nowIso,
     updatedBy,
   };
+  const payloadStr = JSON.stringify(payload);
+  const upsertSettingSql = `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`;
 
-  db.prepare(
-    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).run(DATABASE_BACKEND_SETTING_KEY, JSON.stringify(payload));
+  await sqliteBootstrap.run(upsertSettingSql, DATABASE_BACKEND_SETTING_KEY, payloadStr);
 
-  if (targetMode === 'sqlite') {
+  if (targetMode === 'postgres') {
+    const pgDb = setActiveAppDbEngine('postgres');
+    await initPostgresSchema(pgDb);
+    await pgDb.run(upsertSettingSql, DATABASE_BACKEND_SETTING_KEY, payloadStr).catch(() => undefined);
+  } else {
+    setActiveAppDbEngine('sqlite');
     await closePgPool().catch(() => undefined);
   }
 

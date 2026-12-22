@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 
 export interface MediaRetentionConfig {
@@ -70,10 +70,8 @@ export const DEFAULT_MEDIA_RETENTION_CONFIG: MediaRetentionConfig = {
 
 const SETTINGS_KEY = 'mediaRetention';
 
-function getDbSetting<T>(db: Database.Database, key: string, fallback: T): T {
-  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
-    | { value: string }
-    | undefined;
+async function getDbSetting<T>(db: AppDb, key: string, fallback: T): Promise<T> {
+  const row = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', key);
   if (!row) return fallback;
   try {
     return { ...fallback, ...(JSON.parse(row.value) as Partial<T>) };
@@ -82,16 +80,18 @@ function getDbSetting<T>(db: Database.Database, key: string, fallback: T): T {
   }
 }
 
-function saveDbSetting(db: Database.Database, key: string, value: unknown): void {
-  db.prepare(
+async function saveDbSetting(db: AppDb, key: string, value: unknown): Promise<void> {
+  await db.run(
     `INSERT INTO app_settings (key, value, updated_at)
      VALUES (?, ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).run(key, JSON.stringify(value));
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+    key,
+    JSON.stringify(value)
+  );
 }
 
-export function getMediaRetentionConfig(db: Database.Database): MediaRetentionConfig {
-  const raw = getDbSetting<MediaRetentionConfig>(db, SETTINGS_KEY, DEFAULT_MEDIA_RETENTION_CONFIG);
+export async function getMediaRetentionConfig(db: AppDb): Promise<MediaRetentionConfig> {
+  const raw = await getDbSetting<MediaRetentionConfig>(db, SETTINGS_KEY, DEFAULT_MEDIA_RETENTION_CONFIG);
   const days = Math.min(365, Math.max(1, Math.round(Number(raw.retentionDays) || DEFAULT_RETENTION_DAYS)));
   return {
     enabled: Boolean(raw.enabled),
@@ -108,8 +108,8 @@ export function getMediaRetentionConfig(db: Database.Database): MediaRetentionCo
   };
 }
 
-export function saveMediaRetentionConfig(
-  db: Database.Database,
+export async function saveMediaRetentionConfig(
+  db: AppDb,
   patch: Partial<
     Pick<
       MediaRetentionConfig,
@@ -123,8 +123,8 @@ export function saveMediaRetentionConfig(
       | 'cleanTemporary'
     >
   >
-): MediaRetentionConfig {
-  const current = getMediaRetentionConfig(db);
+): Promise<MediaRetentionConfig> {
+  const current = await getMediaRetentionConfig(db);
   const nextDays =
     patch.retentionDays !== undefined
       ? Math.min(365, Math.max(1, Math.round(Number(patch.retentionDays))))
@@ -140,7 +140,7 @@ export function saveMediaRetentionConfig(
     cleanPreviews: patch.cleanPreviews !== undefined ? Boolean(patch.cleanPreviews) : current.cleanPreviews,
     cleanTemporary: patch.cleanTemporary !== undefined ? Boolean(patch.cleanTemporary) : current.cleanTemporary,
   };
-  saveDbSetting(db, SETTINGS_KEY, next);
+  await saveDbSetting(db, SETTINGS_KEY, next);
   return next;
 }
 
@@ -283,11 +283,11 @@ function removeEmptySubdirectories(dir: string, rootDir: string, excludeSubdir?:
   }
 }
 
-export function getMediaStorageUsageSummary(
-  db: Database.Database,
+export async function getMediaStorageUsageSummary(
+  db: AppDb,
   overrideDays?: number
-): MediaStorageUsageSummary {
-  const cfg = getMediaRetentionConfig(db);
+): Promise<MediaStorageUsageSummary> {
+  const cfg = await getMediaRetentionConfig(db);
   const days =
     overrideDays !== undefined && Number.isFinite(overrideDays)
       ? Math.min(365, Math.max(1, Math.round(overrideDays)))
@@ -337,11 +337,11 @@ export function getMediaStorageUsageSummary(
   };
 }
 
-export function runMediaRetentionCleanup(
-  db: Database.Database,
+export async function runMediaRetentionCleanup(
+  db: AppDb,
   options?: { dryRun?: boolean; overrideDays?: number; force?: boolean }
-): MediaCleanupResult {
-  const cfg = getMediaRetentionConfig(db);
+): Promise<MediaCleanupResult> {
+  const cfg = await getMediaRetentionConfig(db);
   const dryRun = Boolean(options?.dryRun);
   const days =
     options?.overrideDays !== undefined && Number.isFinite(options.overrideDays)
@@ -403,7 +403,7 @@ export function runMediaRetentionCleanup(
       lastDeletedFiles: deletedFiles,
       lastFreedBytes: freedBytes,
     };
-    saveDbSetting(db, SETTINGS_KEY, updated);
+    await saveDbSetting(db, SETTINGS_KEY, updated);
   }
 
   return {

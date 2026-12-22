@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 import {
   decryptCredentialPayload,
@@ -114,13 +114,14 @@ function loadEnvCredentials(platform: SocialPlatform): Record<string, string> | 
   return null;
 }
 
-export function resolvePlatformCredentials(
-  db: Database.Database,
+export async function resolvePlatformCredentials(
+  db: AppDb,
   platform: SocialPlatform
-): { creds: Record<string, string> | null; source: 'database' | 'environment' | 'none' } {
-  const row = db
-    .prepare('SELECT encrypted_credentials FROM social_accounts WHERE platform = ?')
-    .get(platform) as { encrypted_credentials: string } | undefined;
+): Promise<{ creds: Record<string, string> | null; source: 'database' | 'environment' | 'none' }> {
+  const row = await db.get<{ encrypted_credentials: string }>(
+    'SELECT encrypted_credentials FROM social_accounts WHERE platform = ?',
+    [platform]
+  );
 
   if (row && row.encrypted_credentials && row.encrypted_credentials !== '{}') {
     try {
@@ -140,8 +141,8 @@ export function resolvePlatformCredentials(
   return { creds: null, source: 'none' };
 }
 
-export function saveSocialAccountConfig(
-  db: Database.Database,
+export async function saveSocialAccountConfig(
+  db: AppDb,
   params: {
     platform: SocialPlatform;
     accountLabel: string;
@@ -152,14 +153,15 @@ export function saveSocialAccountConfig(
     defaultFormat: 'vertical' | 'landscape' | 'square';
     tosComplianceAck: boolean;
   }
-): void {
+): Promise<void> {
   const policy = PLATFORM_POLICIES[params.platform];
   const safeCap = Math.max(1, Math.min(policy.dailyCapMax, Math.round(params.dailyCap)));
   const safeInterval = Math.max(policy.minIntervalFloorMinutes, Math.min(720, Math.round(params.minIntervalMinutes)));
 
-  const existing = db
-    .prepare('SELECT encrypted_credentials, masked_hint FROM social_accounts WHERE platform = ?')
-    .get(params.platform) as { encrypted_credentials: string; masked_hint: string } | undefined;
+  const existing = await db.get<{ encrypted_credentials: string; masked_hint: string }>(
+    'SELECT encrypted_credentials, masked_hint FROM social_accounts WHERE platform = ?',
+    [params.platform]
+  );
 
   let nextEncrypted = existing?.encrypted_credentials || '{}';
   let nextHint = existing?.masked_hint || '';
@@ -190,7 +192,7 @@ export function saveSocialAccountConfig(
     nextHint = maskSecretValue(keySecret);
   }
 
-  db.prepare(
+  await db.run(
     `INSERT INTO social_accounts (
        platform, account_label, is_enabled, encrypted_credentials, masked_hint,
        daily_cap, min_interval_minutes, default_format, tos_compliance_ack, updated_at
@@ -204,51 +206,49 @@ export function saveSocialAccountConfig(
        min_interval_minutes = excluded.min_interval_minutes,
        default_format = excluded.default_format,
        tos_compliance_ack = excluded.tos_compliance_ack,
-       updated_at = datetime('now')`
-  ).run(
-    params.platform,
-    params.accountLabel.trim(),
-    params.isEnabled ? 1 : 0,
-    nextEncrypted,
-    nextHint,
-    safeCap,
-    safeInterval,
-    params.defaultFormat,
-    params.tosComplianceAck ? 1 : 0
+       updated_at = datetime('now')`,
+    [
+      params.platform,
+      params.accountLabel.trim(),
+      params.isEnabled ? 1 : 0,
+      nextEncrypted,
+      nextHint,
+      safeCap,
+      safeInterval,
+      params.defaultFormat,
+      params.tosComplianceAck ? 1 : 0,
+    ]
   );
 }
 
-export function listPublicSocialAccounts(db: Database.Database): PublicSocialAccountView[] {
+export async function listPublicSocialAccounts(db: AppDb): Promise<PublicSocialAccountView[]> {
   const platforms: SocialPlatform[] = ['youtube', 'instagram', 'facebook', 'twitter'];
   const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const out: PublicSocialAccountView[] = [];
 
-  return platforms.map((platform) => {
+  for (const platform of platforms) {
     const policy = PLATFORM_POLICIES[platform];
-    const row = db.prepare('SELECT * FROM social_accounts WHERE platform = ?').get(platform) as
-      | {
-          account_label: string;
-          is_enabled: number;
-          masked_hint: string;
-          daily_cap: number;
-          min_interval_minutes: number;
-          default_format: 'vertical' | 'landscape' | 'square';
-          tos_compliance_ack: number;
-          last_verified_at: string | null;
-          last_error: string | null;
-        }
-      | undefined;
+    const row = await db.get<{
+      account_label: string;
+      is_enabled: number;
+      masked_hint: string;
+      daily_cap: number;
+      min_interval_minutes: number;
+      default_format: 'vertical' | 'landscape' | 'square';
+      tos_compliance_ack: number;
+      last_verified_at: string | null;
+      last_error: string | null;
+    }>('SELECT * FROM social_accounts WHERE platform = ?', [platform]);
 
-    const resolved = resolvePlatformCredentials(db, platform);
-    const postsLast24h = (
-      db
-        .prepare(
-          `SELECT COUNT(*) as c FROM social_publish_queue
-           WHERE platform = ? AND status = 'PUBLISHED' AND published_at >= ?`
-        )
-        .get(platform, since24h) as { c: number }
-    ).c;
+    const resolved = await resolvePlatformCredentials(db, platform);
+    const postsRow = await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM social_publish_queue
+       WHERE platform = ? AND status = 'PUBLISHED' AND published_at >= ?`,
+      [platform, since24h]
+    );
+    const postsLast24h = postsRow?.c ?? 0;
 
-    return {
+    out.push({
       platform,
       accountLabel: row?.account_label || `${platform.toUpperCase()} Channel`,
       isEnabled: Boolean(row?.is_enabled),
@@ -267,8 +267,10 @@ export function listPublicSocialAccounts(db: Database.Database): PublicSocialAcc
       lastError: row?.last_error ?? null,
       policy,
       postsLast24h,
-    };
-  });
+    });
+  }
+
+  return out;
 }
 
 /**
@@ -307,8 +309,8 @@ export function formatCompliantPostCopy(params: {
  * 3. Enforces minimum inter-post time cooldown (`minIntervalMinutes`)
  * 4. Prevents duplicate upload of the exact same job/media to the same platform
  */
-export function validatePublishCompliance(
-  db: Database.Database,
+export async function validatePublishCompliance(
+  db: AppDb,
   params: {
     platform: SocialPlatform;
     accountId?: number | null;
@@ -316,8 +318,8 @@ export function validatePublishCompliance(
     mediaPath: string;
     format: string;
   }
-): { allowed: boolean; reason?: string; retryAfterMinutes?: number } {
-  const account = listPublicSocialAccounts(db).find((a) => a.platform === params.platform);
+): Promise<{ allowed: boolean; reason?: string; retryAfterMinutes?: number }> {
+  const account = (await listPublicSocialAccounts(db)).find((a) => a.platform === params.platform);
   if (!account) return { allowed: false, reason: 'Unsupported platform.' };
   if (!account.tosComplianceAck) {
     return { allowed: false, reason: 'Platform Terms-of-Service acknowledgment is required before automated posting.' };
@@ -332,18 +334,16 @@ export function validatePublishCompliance(
   // Duplicate upload check scoped to the target account when accountId is provided
   const dup =
     params.accountId != null
-      ? db
-          .prepare(
-            `SELECT id FROM social_publish_queue
-             WHERE platform = ? AND account_id = ? AND job_id = ? AND status = 'PUBLISHED' LIMIT 1`
-          )
-          .get(params.platform, params.accountId, params.jobId)
-      : db
-          .prepare(
-            `SELECT id FROM social_publish_queue
-             WHERE platform = ? AND job_id = ? AND status = 'PUBLISHED' LIMIT 1`
-          )
-          .get(params.platform, params.jobId);
+      ? await db.get(
+          `SELECT id FROM social_publish_queue
+           WHERE platform = ? AND account_id = ? AND job_id = ? AND status = 'PUBLISHED' LIMIT 1`,
+          [params.platform, params.accountId, params.jobId]
+        )
+      : await db.get(
+          `SELECT id FROM social_publish_queue
+           WHERE platform = ? AND job_id = ? AND status = 'PUBLISHED' LIMIT 1`,
+          [params.platform, params.jobId]
+        );
   if (dup) {
     return {
       allowed: false,
@@ -364,13 +364,12 @@ export function validatePublishCompliance(
   }
 
   // Minimum spacing check against most recent published post
-  const lastPub = db
-    .prepare(
-      `SELECT published_at FROM social_publish_queue
-       WHERE platform = ? AND status = 'PUBLISHED' AND published_at IS NOT NULL
-       ORDER BY published_at DESC LIMIT 1`
-    )
-    .get(params.platform) as { published_at: string } | undefined;
+  const lastPub = await db.get<{ published_at: string }>(
+    `SELECT published_at FROM social_publish_queue
+     WHERE platform = ? AND status = 'PUBLISHED' AND published_at IS NOT NULL
+     ORDER BY published_at DESC LIMIT 1`,
+    [params.platform]
+  );
 
   if (lastPub) {
     const elapsedMin = (Date.now() - new Date(lastPub.published_at).getTime()) / (60 * 1000);
@@ -440,10 +439,10 @@ export function buildOAuth1Header(params: {
 
 // ---------------- CONNECTION VERIFICATION ----------------
 export async function verifySocialAccountConnection(
-  db: Database.Database,
+  db: AppDb,
   platform: SocialPlatform
 ): Promise<{ ok: boolean; accountLabel?: string; details: string }> {
-  const { creds } = resolvePlatformCredentials(db, platform);
+  const { creds } = await resolvePlatformCredentials(db, platform);
   if (!creds) {
     return { ok: false, details: `No credentials configured for ${platform}.` };
   }
@@ -472,7 +471,10 @@ export async function verifySocialAccountConnection(
         throw new Error(chanJson.error?.message || 'Unable to read YouTube channel details.');
       }
       const label = chanJson.items[0].snippet?.title || 'YouTube Channel';
-      db.prepare(`UPDATE social_accounts SET account_label = ?, last_verified_at = datetime('now'), last_error = NULL WHERE platform = 'youtube'`).run(label);
+      await db.run(
+        `UPDATE social_accounts SET account_label = ?, last_verified_at = datetime('now'), last_error = NULL WHERE platform = 'youtube'`,
+        [label]
+      );
       return { ok: true, accountLabel: label, details: `Connected to YouTube channel: ${label}` };
     }
 
@@ -487,7 +489,10 @@ export async function verifySocialAccountConnection(
         throw new Error(data.error?.message || 'Facebook Page verification failed.');
       }
       const label = data.name || `Page ${data.id}`;
-      db.prepare(`UPDATE social_accounts SET account_label = ?, last_verified_at = datetime('now'), last_error = NULL WHERE platform = 'facebook'`).run(label);
+      await db.run(
+        `UPDATE social_accounts SET account_label = ?, last_verified_at = datetime('now'), last_error = NULL WHERE platform = 'facebook'`,
+        [label]
+      );
       return { ok: true, accountLabel: label, details: `Connected to Facebook Page: ${label}` };
     }
 
@@ -502,7 +507,10 @@ export async function verifySocialAccountConnection(
         throw new Error(data.error?.message || 'Instagram Business verification failed.');
       }
       const label = data.username ? `@${data.username}` : `IG ${data.id}`;
-      db.prepare(`UPDATE social_accounts SET account_label = ?, last_verified_at = datetime('now'), last_error = NULL WHERE platform = 'instagram'`).run(label);
+      await db.run(
+        `UPDATE social_accounts SET account_label = ?, last_verified_at = datetime('now'), last_error = NULL WHERE platform = 'instagram'`,
+        [label]
+      );
       return { ok: true, accountLabel: label, details: `Connected to Instagram Business: ${label}` };
     }
 
@@ -522,18 +530,21 @@ export async function verifySocialAccountConnection(
       throw new Error(data.detail || data.title || 'X/Twitter OAuth 1.0a verification failed.');
     }
     const label = `@${data.data.username}`;
-    db.prepare(`UPDATE social_accounts SET account_label = ?, last_verified_at = datetime('now'), last_error = NULL WHERE platform = 'twitter'`).run(label);
+    await db.run(
+      `UPDATE social_accounts SET account_label = ?, last_verified_at = datetime('now'), last_error = NULL WHERE platform = 'twitter'`,
+      [label]
+    );
     return { ok: true, accountLabel: label, details: `Connected to X account: ${label}` };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    db.prepare(`UPDATE social_accounts SET last_error = ? WHERE platform = ?`).run(msg, platform);
+    await db.run(`UPDATE social_accounts SET last_error = ? WHERE platform = ?`, [msg, platform]);
     return { ok: false, details: msg };
   }
 }
 
 // ---------------- OFFICIAL PLATFORM PUBLISHERS ----------------
 export async function publishVideoToPlatform(
-  db: Database.Database,
+  db: AppDb,
   params: {
     platform: SocialPlatform;
     accountId?: number | null;
@@ -545,7 +556,7 @@ export async function publishVideoToPlatform(
     format: string;
   }
 ): Promise<{ remotePostId: string; remoteUrl: string }> {
-  const compliance = validatePublishCompliance(db, {
+  const compliance = await validatePublishCompliance(db, {
     platform: params.platform,
     accountId: params.accountId,
     jobId: params.jobId,
@@ -556,7 +567,7 @@ export async function publishVideoToPlatform(
     throw new Error(compliance.reason || 'Blocked by platform compliance rules.');
   }
 
-  const { creds } = resolvePlatformCredentials(db, params.platform);
+  const { creds } = await resolvePlatformCredentials(db, params.platform);
   if (!creds) throw new Error(`Credentials unavailable for ${params.platform}`);
 
   const formatted = formatCompliantPostCopy({

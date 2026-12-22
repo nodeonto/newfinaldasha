@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import {
   AnimationPresetId,
   BroadcastReelMeta,
@@ -125,8 +125,8 @@ export interface BrandTestResponse {
   checks: BrandTestAuditCheck[];
 }
 
-function buildKnowledgeVideoSlides(
-  db: Database.Database,
+async function buildKnowledgeVideoSlides(
+  db: AppDb,
   params: {
     brandGroupId: number;
     identity: BrandIdentity;
@@ -134,31 +134,28 @@ function buildKnowledgeVideoSlides(
     locationName: string;
     language: 'hi' | 'en';
   }
-): {
+): Promise<{
   title: string;
   slides: VideoSlideSpec[];
   defaultCaption: string;
   defaultHashtags: string;
   hookInfo: BrandTestResponse['hookInfo'];
-} {
-  const kRow = db
-    .prepare(
-      `SELECT id, entry_key, title, subtitle, slides_json, caption, hashtags_json
-       FROM knowledge_entries
-       WHERE is_active = 1 AND (language = ? OR language = 'common')
-       ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, id ASC LIMIT 1`
-    )
-    .get(params.language) as
-    | {
-        id: number;
-        entry_key: string;
-        title: string;
-        subtitle: string;
-        slides_json: string;
-        caption: string;
-        hashtags_json: string;
-      }
-    | undefined;
+}> {
+  const kRow = await db.get<{
+    id: number;
+    entry_key: string;
+    title: string;
+    subtitle: string;
+    slides_json: string;
+    caption: string;
+    hashtags_json: string;
+  }>(
+    `SELECT id, entry_key, title, subtitle, slides_json, caption, hashtags_json
+     FROM knowledge_entries
+     WHERE is_active = 1 AND (language = ? OR language = 'common')
+     ORDER BY COALESCE(last_used_at, '1970-01-01') ASC, id ASC LIMIT 1`,
+    params.language
+  );
 
   if (!kRow) {
     throw new Error('No active knowledge entries found in Data Bank.');
@@ -176,7 +173,7 @@ function buildKnowledgeVideoSlides(
     .update(`${params.date}_knowledge_${params.language}_${params.brandGroupId}`)
     .digest('hex');
 
-  const hookPick = selectUniquePhrase(db, {
+  const hookPick = await selectUniquePhrase(db, {
     language: params.language,
     category: 'hook',
     seedHex,
@@ -261,24 +258,24 @@ function buildKnowledgeVideoSlides(
 }
 
 export async function runBrandTestGeneration(
-  db: Database.Database,
+  db: AppDb,
   brandGroupId: number,
   input: BrandTestRequestInput
 ): Promise<BrandTestResponse> {
-  const brand = listBrandGroups(db).find((g) => g.id === brandGroupId);
+  const brand = (await listBrandGroups(db)).find((g) => g.id === brandGroupId);
   if (!brand) {
     throw new Error(`Brand ID ${brandGroupId} not found.`);
   }
 
-  const identity = getBrandIdentityForGroup(db, brandGroupId);
-  const readiness = getBrandReadinessSummary(db, brandGroupId);
-  const designs = listBrandDesigns(db, brandGroupId);
+  const identity = await getBrandIdentityForGroup(db, brandGroupId);
+  const readiness = await getBrandReadinessSummary(db, brandGroupId);
+  const designs = await listBrandDesigns(db, brandGroupId);
   const activeDesignIds = designs.filter((d) => d.isActive).map((d) => d.templateId);
 
-  const loc = getLocationById(db, input.locationId);
+  const loc = await getLocationById(db, input.locationId);
   const istNow = getNowIstParts(new Date());
   const dateStr = input.date || istNow.dateIst;
-  getOrComputeDailyAstronomy(db, dateStr, loc.id);
+  await getOrComputeDailyAstronomy(db, dateStr, loc.id);
 
   const isAutoRotate = !input.templateId || input.templateId === 'auto';
   const effectiveRotationConfig = {
@@ -294,13 +291,11 @@ export async function runBrandTestGeneration(
     true
   ).map((t) => t.id);
 
-  const historyRows = db
-    .prepare(
-      `SELECT details_json FROM automation_logs
-       WHERE category = 'brand_test_lab'
-       ORDER BY id DESC LIMIT 400`
-    )
-    .all() as Array<{ details_json: string | null }>;
+  const historyRows = await db.all<{ details_json: string | null }>(
+    `SELECT details_json FROM automation_logs
+     WHERE category = 'brand_test_lab'
+     ORDER BY id DESC LIMIT 400`
+  );
 
   const historyNewestFirst: BrandTestRotationHistoryEntry[] = [];
   for (const row of historyRows) {
@@ -354,14 +349,14 @@ export async function runBrandTestGeneration(
 
   const designPrefs = {
     ...DEFAULT_VIDEO_DESIGN_PREFERENCES,
-    ...getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', {}),
+    ...(await getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', {})),
   };
   const resolvedAnim = resolveAnimationPreset(designPrefs.currentAnimationId);
   const designRow = designs.find((d) => d.templateId === plan.template.id);
   const designName = designRow?.displayName || plan.template.name;
-  const autoCfg = getAutopilotConfig(db);
+  const autoCfg = await getAutopilotConfig(db);
 
-  const linkedProfiles = listSocialProfiles(db).filter((p) => p.brandGroupId === brandGroupId);
+  const linkedProfiles = (await listSocialProfiles(db)).filter((p) => p.brandGroupId === brandGroupId);
   const matchingProfiles = linkedProfiles.filter(
     (p) =>
       p.isEnabled &&
@@ -444,7 +439,7 @@ export async function runBrandTestGeneration(
     };
 
     if (plan.contentType === 'knowledge') {
-      const k = buildKnowledgeVideoSlides(db, {
+      const k = await buildKnowledgeVideoSlides(db, {
         brandGroupId,
         identity,
         date: dateStr,
@@ -453,7 +448,7 @@ export async function runBrandTestGeneration(
       });
       built = k;
     } else if (plan.contentType === 'dosh_upay') {
-      built = buildDoshUpayVideoSlides(db, {
+      built = await buildDoshUpayVideoSlides(db, {
         brandGroupId,
         identity,
         date: dateStr,
@@ -463,7 +458,7 @@ export async function runBrandTestGeneration(
         claimHook: false,
       });
     } else if (plan.contentType === 'vastu') {
-      built = buildVastuVideoSlides(db, {
+      built = await buildVastuVideoSlides(db, {
         brandGroupId,
         identity,
         date: dateStr,
@@ -473,7 +468,7 @@ export async function runBrandTestGeneration(
         claimHook: false,
       });
     } else if (plan.contentType === 'palmistry') {
-      built = buildPalmistryVideoSlides(db, {
+      built = await buildPalmistryVideoSlides(db, {
         brandGroupId,
         identity,
         date: dateStr,
@@ -483,7 +478,7 @@ export async function runBrandTestGeneration(
         claimHook: false,
       });
     } else {
-      const r = buildRichSlidesForContent(db, {
+      const r = await buildRichSlidesForContent(db, {
         date: dateStr,
         locationId: loc.id,
         contentType: plan.contentType,
@@ -554,10 +549,14 @@ export async function runBrandTestGeneration(
         isTestLabRender: true,
         slidesCount: built.slides.length,
       };
-      db.prepare(
+      await db.run(
         `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-         VALUES (?, 'video_render', 'QUEUED', 0, ?, ?, ?)`
-      ).run(renderJobId, plan.videoFormat, resolvedTemplate.name, JSON.stringify(inputManifest));
+         VALUES (?, 'video_render', 'QUEUED', 0, ?, ?, ?)`,
+        renderJobId,
+        plan.videoFormat,
+        resolvedTemplate.name,
+        JSON.stringify(inputManifest)
+      );
 
       const { workerPool } = await import('./worker_pool_service');
       void workerPool
@@ -589,15 +588,17 @@ export async function runBrandTestGeneration(
             outputFileName: `test_b${brandGroupId}_${resolvedSlug}_${plan.videoFormat}_${renderJobId}.mp4`,
           });
         })
-        .catch((err) => {
+        .catch(async (err) => {
           try {
-            db.prepare(
+            await db.run(
               `UPDATE render_jobs
                SET status = 'FAILED',
                    error_message = COALESCE(error_message, ?),
                    completed_at = COALESCE(completed_at, datetime('now'))
-               WHERE job_id = ? AND status IN ('QUEUED', 'RUNNING', 'PENDING')`
-            ).run(err instanceof Error ? err.message : 'MP4 render failed.', renderJobId);
+               WHERE job_id = ? AND status IN ('QUEUED', 'RUNNING', 'PENDING')`,
+              err instanceof Error ? err.message : 'MP4 render failed.',
+              renderJobId
+            );
           } catch {
             // ignore DB fallback write errors
           }
@@ -633,7 +634,7 @@ export async function runBrandTestGeneration(
       },
     ];
 
-    logAutomationEvent(db, {
+    await logAutomationEvent(db, {
       level: 'info',
       category: 'brand_test_lab',
       message: `Brand "${brand.name}" Video Test generated: "${built.title}" (${designName}) — 0 live posts sent.`,
@@ -723,7 +724,7 @@ export async function runBrandTestGeneration(
     },
   ];
 
-  logAutomationEvent(db, {
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'brand_test_lab',
     message: `Brand "${brand.name}" ${plan.mediaType === 'carousel' ? 'Carousel' : 'Image'} Test rendered: "${deck.title}" (${deck.slideCount} slide PNGs).`,

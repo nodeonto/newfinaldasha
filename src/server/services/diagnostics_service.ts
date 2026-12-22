@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 import {
   decryptCredentialPayload,
@@ -53,7 +53,7 @@ export interface DiagnosticCheckResult {
 }
 
 export async function runDiagnosticSuite(
-  db: Database.Database,
+  db: AppDb,
   params: {
     tests?: DiagnosticTestKey[];
     language?: 'hi' | 'en';
@@ -97,9 +97,9 @@ export async function runDiagnosticSuite(
     const start = Date.now();
     try {
       if (key === 'astronomy') {
-        const loc = getLocationById(db);
+        const loc = await getLocationById(db);
         const dateStr = getTodayInTimezone(loc.timezone);
-        const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
+        const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
         const ayanamsaOk = panchang.ayanamsa > 23 && panchang.ayanamsa < 25;
         const horasOk = panchang.planetaryHoras.length === 24;
         const sunriseOk = panchang.sunriseLocal < panchang.sunsetLocal;
@@ -122,7 +122,7 @@ export async function runDiagnosticSuite(
           },
         });
       } else if (key === 'uniqueness') {
-        const report = getUniquenessReport(db);
+        const report = await getUniquenessReport(db);
         const ok = report.totalPhrases > 0 && report.exactDuplicateContentHashes === 0;
         results.push({
           key,
@@ -143,9 +143,7 @@ export async function runDiagnosticSuite(
           (lang === 'hi'
             ? 'नमस्कार, दशमार्ग एस्ट्रोलॉजी स्टूडियो सिस्टम टेस्ट में आपका स्वागत है। आज का पंचांग और राशिफल शुभ रहे।'
             : 'Welcome to Dashamarg Astrology Studio speech diagnostics check. All audio channels are calibrated.');
-        const voiceRow = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('voice') as
-          | { value: string }
-          | undefined;
+        const voiceRow = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', ['voice']);
         let mithiVoiceHi: string | null = null;
         let mithiVoiceEn: string | null = null;
         try {
@@ -163,12 +161,10 @@ export async function runDiagnosticSuite(
           mithiVoiceEn,
           speed: params.voiceSpeed ?? 1.15,
         });
-        const info = db
-          .prepare(
-            `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-             VALUES ('voice_audio', ?, ?, ?, ?)`
-          )
-          .run(
+        const info = await db.run(
+          `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
+           VALUES ('voice_audio', ?, ?, ?, ?)`,
+          [
             `Diagnostic Speech (${lang.toUpperCase()} · ${out.providerUsed})`,
             out.filePath,
             out.fileHash,
@@ -179,8 +175,9 @@ export async function runDiagnosticSuite(
               voiceSpeed: params.voiceSpeed ?? 1.0,
               durationSec: out.durationSec,
               normalized: out.normalized,
-            })
-          );
+            }),
+          ]
+        );
         const assetId = Number(info.lastInsertRowid);
         results.push({
           key,
@@ -211,17 +208,16 @@ export async function runDiagnosticSuite(
         const check = await validateAudioFile(normPath);
         const buf = fs.readFileSync(normPath);
         const hash = crypto.createHash('sha256').update(buf).digest('hex');
-        const info = db
-          .prepare(
-            `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-             VALUES ('bgm_audio', ?, ?, ?, ?)`
-          )
-          .run(
+        const info = await db.run(
+          `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
+           VALUES ('bgm_audio', ?, ?, ?, ?)`,
+          [
             'Diagnostic 432Hz Tanpura Audio (Normalized)',
             normPath,
             hash,
-            JSON.stringify({ diagnostic: true, durationSec: norm.durationSec })
-          );
+            JSON.stringify({ diagnostic: true, durationSec: norm.durationSec }),
+          ]
+        );
         results.push({
           key,
           title: '432Hz Audio Bed & Loudness Mastering',
@@ -238,11 +234,11 @@ export async function runDiagnosticSuite(
           mediaAssetId: Number(info.lastInsertRowid),
         });
       } else if (key === 'video_pipeline') {
-        const loc = getLocationById(db);
+        const loc = await getLocationById(db);
         const dateStr = getTodayInTimezone(loc.timezone);
-        const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
+        const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
         const format: VideoFormat = params.videoFormat || 'vertical';
-        const savedDesign = getAppSetting<VideoDesignPreferences>(db, 'videoDesign', DEFAULT_VIDEO_DESIGN_PREFERENCES);
+        const savedDesign = await getAppSetting<VideoDesignPreferences>(db, 'videoDesign', DEFAULT_VIDEO_DESIGN_PREFERENCES);
         const template = resolveVideoTemplate(
           params.templateId || params.themeName || savedDesign.currentTemplateId || savedDesign.defaultTemplateId
         );
@@ -250,17 +246,18 @@ export async function runDiagnosticSuite(
           params.animationPresetId || savedDesign.currentAnimationId || savedDesign.defaultAnimationId
         );
         const themeName = template.name;
-        const brandCfg = getBrandWatermarkConfig(db);
+        const brandCfg = await getBrandWatermarkConfig(db);
         const jobId = `diag_vid_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
 
-        db.prepare(
+        await db.run(
           `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-           VALUES (?, 'diagnostic_test', 'QUEUED', 0, ?, ?, ?)`
-        ).run(
-          jobId,
-          format,
-          themeName,
-          JSON.stringify({ templateId: template.id, animationPresetId: animPreset.id })
+           VALUES (?, 'diagnostic_test', 'QUEUED', 0, ?, ?, ?)`,
+          [
+            jobId,
+            format,
+            themeName,
+            JSON.stringify({ templateId: template.id, animationPresetId: animPreset.id }),
+          ]
         );
 
         const renderRes = await renderVideoJob(db, {
@@ -346,7 +343,10 @@ export async function runDiagnosticSuite(
           videoJobId: jobId,
         });
       } else if (key === 'database_vault') {
-        const integrity = (db.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check;
+        const isPostgres = db.kind === 'postgres';
+        const integrity = isPostgres
+          ? ((await db.get<{ ok: number }>('SELECT 1 AS ok'))?.ok === 1 ? 'ok' : 'error')
+          : ((await db.get<{ integrity_check: string }>('PRAGMA integrity_check'))?.integrity_check ?? 'error');
         const samplePayload = { testToken: 'vault_probe_secret_2026' };
         const enc = encryptCredentialPayload(samplePayload);
         const dec = decryptCredentialPayload(enc);
@@ -365,16 +365,20 @@ export async function runDiagnosticSuite(
           title: 'Database Integrity, Storage & AES-256-GCM Vault',
           ok,
           durationMs: Date.now() - start,
-          summary: `SQLite WAL integrity=${integrity}, AES-256-GCM round-trip verified, HMAC signatures verified, all storage directories writable.`,
+          summary: isPostgres
+            ? `PostgreSQL connectivity=${integrity}, AES-256-GCM round-trip verified, HMAC signatures verified, all storage directories writable.`
+            : `SQLite WAL integrity=${integrity}, AES-256-GCM round-trip verified, HMAC signatures verified, all storage directories writable.`,
           details: {
-            sqliteIntegrity: integrity,
+            databaseBackend: db.kind,
+            sqliteIntegrity: isPostgres ? undefined : integrity,
+            postgresConnectivity: isPostgres ? integrity : undefined,
             vaultRoundTrip: vaultOk,
             hmacSignatureCheck: sigOk,
             dirsWritable,
           },
         });
       } else if (key === 'social_channels') {
-        const accounts = listPublicSocialAccounts(db);
+        const accounts = await listPublicSocialAccounts(db);
         const voiceHealth = await getVoiceHealthReport();
         const liveChecks: Record<string, { ok: boolean; details: string }> = {};
         if (params.verifyLiveSocial) {

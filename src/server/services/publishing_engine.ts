@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 import { formatCompliantPostCopy, PLATFORM_POLICIES, SocialPlatform } from '../engines/social_publisher';
 import {
@@ -233,18 +233,18 @@ export function createDryRunTransport(): PublishTransport {
  * - 1:1 Fleet Simulator (createSimulatedTransport)
  */
 export async function executePublishPipeline(
-  db: Database.Database,
+  db: AppDb,
   ctx: EnginePublishContext,
   transport: PublishTransport,
   hooks?: {
-    onMetaUsagePct?: (accountId: number, pct: number) => void;
-    onFailureState?: (accountId: number, outcome: PipelineExecutionOutcome) => void;
-    onSuccessState?: (accountId: number) => void;
+    onMetaUsagePct?: (accountId: number, pct: number) => void | Promise<void>;
+    onFailureState?: (accountId: number, outcome: PipelineExecutionOutcome) => void | Promise<void>;
+    onSuccessState?: (accountId: number) => void | Promise<void>;
     skipDbDuplicateCheck?: boolean;
   }
 ): Promise<PipelineExecutionOutcome> {
   const startedAt = Date.now();
-  const { attemptId, correlationId } = startPublishAttempt(db, {
+  const { attemptId, correlationId } = await startPublishAttempt(db, {
     runId: ctx.runId,
     mode: transport.mode,
     queueId: ctx.queueId,
@@ -264,14 +264,14 @@ export async function executePublishPipeline(
     retryNumber: ctx.retryNumber ?? 0,
   });
 
-  const finishSkip = (
+  const finishSkip = async (
     stepName: 'RULE_CHECKED' | 'CAP_AND_COOLDOWN' | 'SIMILARITY_CHECK' | 'ASSET_READY' | 'TOKEN_VALID',
     errorClass: ErrorClass,
     message: string,
     status: PublishAttemptStatus = 'SKIPPED',
     similarityScore = 0
-  ): PipelineExecutionOutcome => {
-    recordPublishStep(db, {
+  ): Promise<PipelineExecutionOutcome> => {
+    await recordPublishStep(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -279,7 +279,7 @@ export async function executePublishPipeline(
       stepStatus: status === 'POLICY_STOPPED' ? 'error' : 'warn',
       message,
     });
-    completePublishAttempt(db, {
+    await completePublishAttempt(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -310,7 +310,7 @@ export async function executePublishPipeline(
   };
 
   // Step 1: QUEUED
-  recordPublishStep(db, {
+  await recordPublishStep(db, {
     attemptId,
     correlationId,
     mode: transport.mode,
@@ -336,7 +336,7 @@ export async function executePublishPipeline(
   if (isAccountRestDay(ctx.account.restDays, ctx.dateIst)) {
     return finishSkip('RULE_CHECKED', 'VALIDATION', `Rest day configured for ${ctx.account.accountLabel} on ${ctx.dateIst}.`);
   }
-  recordPublishStep(db, {
+  await recordPublishStep(db, {
     attemptId,
     correlationId,
     mode: transport.mode,
@@ -389,7 +389,7 @@ export async function executePublishPipeline(
     );
   }
 
-  recordPublishStep(db, {
+  await recordPublishStep(db, {
     attemptId,
     correlationId,
     mode: transport.mode,
@@ -401,7 +401,7 @@ export async function executePublishPipeline(
 
   // Step 4: SIMILARITY_CHECK (cross-account anti-spam guard)
   const sim = hooks?.skipDbDuplicateCheck
-    ? checkCrossAccountDuplicateRisk(db, {
+    ? await checkCrossAccountDuplicateRisk(db, {
         accountId: ctx.account.id,
         platform: ctx.account.platform,
         contentHash: ctx.contentHash,
@@ -409,7 +409,7 @@ export async function executePublishPipeline(
         extraRecentItems: ctx.extraRecentItems,
         lookbackDays: 0,
       })
-    : checkCrossAccountDuplicateRisk(db, {
+    : await checkCrossAccountDuplicateRisk(db, {
         accountId: ctx.account.id,
         platform: ctx.account.platform,
         contentHash: ctx.contentHash,
@@ -421,7 +421,7 @@ export async function executePublishPipeline(
     if (transport.mode === 'live') {
       return finishSkip('SIMILARITY_CHECK', 'DUPLICATE_RISK', sim.reason || 'Duplicate content across sibling accounts blocked.', 'SKIPPED', sim.maxSimilarity);
     }
-    recordPublishStep(db, {
+    await recordPublishStep(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -431,7 +431,7 @@ export async function executePublishPipeline(
       details: { similarityScore: sim.maxSimilarity, matchedAccount: sim.matchedAccountLabel },
     });
   } else if (sim.reason) {
-    recordPublishStep(db, {
+    await recordPublishStep(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -441,7 +441,7 @@ export async function executePublishPipeline(
       details: { similarityScore: sim.maxSimilarity, matchedAccount: sim.matchedAccountLabel },
     });
   } else {
-    recordPublishStep(db, {
+    await recordPublishStep(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -465,7 +465,7 @@ export async function executePublishPipeline(
       return finishSkip('ASSET_READY', 'VALIDATION', 'Instagram Graph API requires a public https:// APP_URL.');
     }
   }
-  recordPublishStep(db, {
+  await recordPublishStep(db, {
     attemptId,
     correlationId,
     mode: transport.mode,
@@ -483,7 +483,7 @@ export async function executePublishPipeline(
   if (transport.mode === 'live' && tokenStatus.tokenAlertLevel === 'expired') {
     return finishSkip('TOKEN_VALID', 'AUTH_EXPIRED', `OAuth token expired on ${ctx.account.tokenExpiresAt}. Re-authenticate account.`);
   }
-  recordPublishStep(db, {
+  await recordPublishStep(db, {
     attemptId,
     correlationId,
     mode: transport.mode,
@@ -509,7 +509,7 @@ export async function executePublishPipeline(
     caption: finalCaption,
     hashtags: combinedHashtags,
   });
-  recordPublishStep(db, {
+  await recordPublishStep(db, {
     attemptId,
     correlationId,
     mode: transport.mode,
@@ -533,10 +533,10 @@ export async function executePublishPipeline(
     });
     const reqLatency = res.latencyMs || Date.now() - reqStarted;
     if (typeof res.metaUsagePct === 'number' && hooks?.onMetaUsagePct) {
-      hooks.onMetaUsagePct(ctx.account.id, res.metaUsagePct);
+      await hooks.onMetaUsagePct(ctx.account.id, res.metaUsagePct);
     }
 
-    recordPublishStep(db, {
+    await recordPublishStep(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -553,7 +553,7 @@ export async function executePublishPipeline(
 
     // Step 9: VERIFIED
     const finalStatus: PublishAttemptStatus = transport.mode === 'live' ? 'PUBLISHED' : 'SIMULATED_OK';
-    recordPublishStep(db, {
+    await recordPublishStep(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -566,7 +566,7 @@ export async function executePublishPipeline(
       details: { remoteUrl: res.remoteUrl },
     });
 
-    completePublishAttempt(db, {
+    await completePublishAttempt(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -583,7 +583,7 @@ export async function executePublishPipeline(
       remoteUrl: res.remoteUrl,
     });
 
-    if (hooks?.onSuccessState) hooks.onSuccessState(ctx.account.id);
+    if (hooks?.onSuccessState) await hooks.onSuccessState(ctx.account.id);
 
     return {
       attemptId,
@@ -615,7 +615,7 @@ export async function executePublishPipeline(
         ? 'RETRYING'
         : 'FAILED';
 
-    recordPublishStep(db, {
+    await recordPublishStep(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -626,7 +626,7 @@ export async function executePublishPipeline(
       latencyMs: Date.now() - reqStarted,
     });
 
-    completePublishAttempt(db, {
+    await completePublishAttempt(db, {
       attemptId,
       correlationId,
       mode: transport.mode,
@@ -660,7 +660,7 @@ export async function executePublishPipeline(
       nextRetryAt,
     };
 
-    if (hooks?.onFailureState) hooks.onFailureState(ctx.account.id, outcome);
+    if (hooks?.onFailureState) await hooks.onFailureState(ctx.account.id, outcome);
     return outcome;
   }
 }
@@ -769,8 +769,8 @@ export interface FleetSimulationSummary {
 
 const FLEET_SIM_LATEST_KEY = 'autopilot_fleet_sim_latest';
 
-export function getLatestFleetSimulation(db: Database.Database): FleetSimulationSummary | null {
-  const row = db.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(FLEET_SIM_LATEST_KEY) as { value: string } | undefined;
+export async function getLatestFleetSimulation(db: AppDb): Promise<FleetSimulationSummary | null> {
+  const row = await db.get<{ value: string }>(`SELECT value FROM app_settings WHERE key = ?`, [FLEET_SIM_LATEST_KEY]);
   if (!row) return null;
   try {
     return JSON.parse(row.value) as FleetSimulationSummary;
@@ -780,7 +780,7 @@ export function getLatestFleetSimulation(db: Database.Database): FleetSimulation
 }
 
 export async function runFleetSimulation(
-  db: Database.Database,
+  db: AppDb,
   params: {
     dateIst: string;
     fleetMode: FleetSimulationMode;
@@ -938,10 +938,11 @@ export async function runFleetSimulation(
     durationMs: Date.now() - startMs,
   };
 
-  db.prepare(
+  await db.run(
     `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).run(FLEET_SIM_LATEST_KEY, JSON.stringify(summary));
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+    [FLEET_SIM_LATEST_KEY, JSON.stringify(summary)]
+  );
 
   return summary;
 }

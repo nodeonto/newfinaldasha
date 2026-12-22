@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { DailyPanchangResult } from './panchang_engine';
 import { SignRashifalResult } from './transit_engine';
 import { NumerologyGuidance } from './numerology_engine';
@@ -67,12 +67,12 @@ export function buildSrtSubtitles(lines: string[], secPerLine = 4): string {
     .join('\n');
 }
 
-export function assemblePanchangScript(
-  db: Database.Database,
+export async function assemblePanchangScript(
+  db: AppDb,
   panchang: DailyPanchangResult,
   language: 'hi' | 'en',
   uniquenessOpts?: UniquenessOptions
-): AssembledScriptResult {
+): Promise<AssembledScriptResult> {
   const seedHex = buildDeterministicSeed({
     contentDate: panchang.date,
     locationId: panchang.location.id,
@@ -85,8 +85,8 @@ export function assemblePanchangScript(
   const phraseIds: number[] = [];
   const warnings: string[] = [];
 
-  const pick = (category: string, sentiment: 'positive' | 'neutral' | 'cautious', fallback: string) => {
-    const res = selectUniquePhrase(db, {
+  const pick = async (category: string, sentiment: 'positive' | 'neutral' | 'cautious', fallback: string) => {
+    const res = await selectUniquePhrase(db, {
       language,
       category,
       sentiment,
@@ -109,14 +109,14 @@ export function assemblePanchangScript(
 
   const brandWordmark = uniquenessOpts?.brandIdentity?.brandWordmark || 'DashaMarg';
   const brandWebsite = uniquenessOpts?.brandIdentity?.websiteLabel || 'dashamarg.com';
-  const hook = pick(
+  const hook = await pick(
     'hook',
     'neutral',
     language === 'hi'
       ? `${brandWordmark} दैनिक पंचांग (${panchang.date}) में आपका स्वागत है।`
       : `Welcome to the ${brandWordmark} Daily Panchang for ${panchang.date}.`
   );
-  const cta = pick(
+  const cta = await pick(
     'cta',
     'positive',
     language === 'hi'
@@ -186,15 +186,15 @@ export function assemblePanchangScript(
   };
 }
 
-export function assembleRashifalScript(
-  db: Database.Database,
+export async function assembleRashifalScript(
+  db: AppDb,
   panchang: DailyPanchangResult,
   rashifal: SignRashifalResult,
   language: 'hi' | 'en',
   recentScriptNgrams?: Set<string>,
   uniquenessOpts?: UniquenessOptions,
   dailyUsedHashes?: Set<string>
-): AssembledScriptResult {
+): Promise<AssembledScriptResult> {
   const seedHex = buildDeterministicSeed({
     contentDate: panchang.date,
     locationId: panchang.location.id,
@@ -211,14 +211,14 @@ export function assembleRashifalScript(
   // Select template structure deterministically (2 variations)
   const templateId = parseInt(seedHex.slice(0, 2), 16) % 2 === 0 ? 'TPL_RASHIFAL_STD_V1' : 'TPL_RASHIFAL_SCORE_FIRST_V1';
 
-  const pickCategory = (
+  const pickCategory = async (
     category: string,
     sentiment: 'positive' | 'neutral' | 'cautious',
     planet: string | null,
     houseRef: number | null,
     fallback: string
-  ): string => {
-    const res = selectUniquePhrase(db, {
+  ): Promise<string> => {
+    const res = await selectUniquePhrase(db, {
       language,
       category,
       sentiment,
@@ -263,7 +263,7 @@ export function assembleRashifalScript(
   const loveSent = sentimentFromScore(rashifal.scores.love.score);
   const healthSent = sentimentFromScore(rashifal.scores.health.score);
 
-  const rawHook = pickCategory(
+  const rawHook = await pickCategory(
     'hook',
     sentimentFromScore(rashifal.scores.overall.score),
     null,
@@ -273,7 +273,7 @@ export function assembleRashifalScript(
   let hook = rawHook;
   if (!hook) {
     if (uniquenessOpts?.brandGroupId) {
-      const tripleFallback = pickUniqueThreeRashiHook(db, {
+      const tripleFallback = await pickUniqueThreeRashiHook(db, {
         date: panchang.date,
         language,
         signsLabel: language === 'hi' ? `${rashifal.hindiName} राशि` : rashifal.name,
@@ -298,7 +298,7 @@ export function assembleRashifalScript(
           : `Daily Vedic Rashifal for ${rashifal.name} (${rashifal.englishName}) on ${panchang.date}.`;
     }
   }
-  const intro = pickCategory(
+  const intro = await pickCategory(
     'intro',
     'neutral',
     null,
@@ -307,7 +307,7 @@ export function assembleRashifalScript(
       ? `आज चंद्रमा आपकी राशि से ${moonTransit.house}वें भाव में और गुरु ${jupTransit.house}वें भाव में गोचर कर रहे हैं।`
       : `Today the Moon transits your ${moonTransit.house}th whole-sign house while Jupiter occupies your ${jupTransit.house}th house.`
   );
-  const career = pickCategory(
+  const career = await pickCategory(
     'career',
     careerSent,
     null,
@@ -316,7 +316,7 @@ export function assembleRashifalScript(
       ? `करियर क्षेत्र में आज ${rashifal.scores.career.score}/100 के संकेत के साथ अनुशासित कार्य लाभ देगा।`
       : `Career outlook scores ${rashifal.scores.career.score}/100; structured planning yields steady workplace progress.`
   );
-  const finance = pickCategory(
+  const finance = await pickCategory(
     'finance',
     finSent,
     null,
@@ -325,7 +325,7 @@ export function assembleRashifalScript(
       ? `आर्थिक पक्ष (${rashifal.scores.finance.score}/100) संतुलित व्यय और स्पष्ट हिसाब से मजबूत रहेगा।`
       : `Financial outlook (${rashifal.scores.finance.score}/100) favors disciplined budgeting and transparent review.`
   );
-  const love = pickCategory(
+  const love = await pickCategory(
     'love',
     loveSent,
     null,
@@ -334,7 +334,7 @@ export function assembleRashifalScript(
       ? `प्रेम और दांपत्य जीवन (${rashifal.scores.love.score}/100) में धैर्य और मधुर संवाद सहायक रहेंगे।`
       : `Relationships (${rashifal.scores.love.score}/100) benefit from attentive listening and measured warmth.`
   );
-  const health = pickCategory(
+  const health = await pickCategory(
     'health',
     healthSent,
     null,
@@ -343,7 +343,7 @@ export function assembleRashifalScript(
       ? `स्वास्थ्य (${rashifal.scores.health.score}/100) के लिए नियमित विश्राम और संतुलित आहार अपनाएं।`
       : `Wellness (${rashifal.scores.health.score}/100) improves with consistent meals and brief restorative breaks.`
   );
-  const transition = pickCategory(
+  const transition = await pickCategory(
     'transition',
     'neutral',
     null,
@@ -352,7 +352,7 @@ export function assembleRashifalScript(
   );
   const brandWordmark = uniquenessOpts?.brandIdentity?.brandWordmark || 'DashaMarg';
   const brandWebsite = uniquenessOpts?.brandIdentity?.websiteLabel || 'dashamarg.com';
-  const cta = pickCategory(
+  const cta = await pickCategory(
     'cta',
     'positive',
     null,
@@ -471,12 +471,12 @@ export function assembleRashifalScript(
   };
 }
 
-export function assembleNumerologyScript(
+export async function assembleNumerologyScript(
   item: NumerologyGuidance,
   language: 'hi' | 'en',
-  db?: Database.Database | null,
+  db?: AppDb | null,
   uniquenessOpts?: UniquenessOptions
-): AssembledScriptResult {
+): Promise<AssembledScriptResult> {
   const seedHex = buildDeterministicSeed({
     contentDate: item.date,
     locationId: 'global',
@@ -488,7 +488,7 @@ export function assembleNumerologyScript(
   const phraseIds: number[] = [];
   let pickedHookText = '';
   if (db) {
-    const hookRes = selectUniquePhrase(db, {
+    const hookRes = await selectUniquePhrase(db, {
       language,
       category: 'hook',
       sentiment: sentimentFromScore(item.harmonyScore),

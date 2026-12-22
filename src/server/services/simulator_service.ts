@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 import {
   DEFAULT_TEMPLATE_ROTATION,
@@ -158,11 +158,12 @@ export interface RunSimulationParams {
   rotation?: Partial<TemplateRotationConfig>;
 }
 
-function saveSimulationPlan(db: Database.Database, plan: SimulationPlan): void {
-  db.prepare(
+async function saveSimulationPlan(db: AppDb, plan: SimulationPlan): Promise<void> {
+  await db.run(
     `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).run(SIMULATOR_STORAGE_KEY, JSON.stringify(plan));
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+    [SIMULATOR_STORAGE_KEY, JSON.stringify(plan)]
+  );
 }
 
 function recomputePlanStats(
@@ -350,7 +351,7 @@ function computeStatusFromChecks(
   return { status: 'READY', note: 'Ready for DRY RUN posting check.' };
 }
 
-function enrichPlanWithLiveJobs(db: Database.Database, plan: SimulationPlan): SimulationPlan {
+async function enrichPlanWithLiveJobs(db: AppDb, plan: SimulationPlan): Promise<SimulationPlan> {
   const jobIds = plan.items.map((i) => i.videoJobId).filter((id): id is string => Boolean(id));
   if (jobIds.length === 0) return plan;
 
@@ -358,11 +359,11 @@ function enrichPlanWithLiveJobs(db: Database.Database, plan: SimulationPlan): Si
     string,
     { status: string; progress: number; error_message: string | null }
   >();
-  const stmt = db.prepare(`SELECT job_id, status, progress, error_message FROM render_jobs WHERE job_id = ?`);
   for (const jobId of jobIds) {
-    const row = stmt.get(jobId) as
-      | { job_id: string; status: string; progress: number; error_message: string | null }
-      | undefined;
+    const row = await db.get<{ job_id: string; status: string; progress: number; error_message: string | null }>(
+      `SELECT job_id, status, progress, error_message FROM render_jobs WHERE job_id = ?`,
+      [jobId]
+    );
     if (row) {
       jobRows.set(row.job_id, {
         status: row.status,
@@ -408,32 +409,30 @@ function enrichPlanWithLiveJobs(db: Database.Database, plan: SimulationPlan): Si
   });
 
   if (!changed) return plan;
-  const profiles = listSocialProfiles(db);
+  const profiles = await listSocialProfiles(db);
   const publicHttpsReady = Boolean(config.appUrl && config.appUrl.startsWith('https://'));
   const updated = recomputePlanStats({ ...plan, items }, profiles.filter((p) => p.isEnabled).length, publicHttpsReady);
-  saveSimulationPlan(db, updated);
+  await saveSimulationPlan(db, updated);
   return updated;
 }
 
-export function getLatestSimulation(db: Database.Database): SimulationPlan | null {
-  const row = db
-    .prepare(`SELECT value FROM app_settings WHERE key = ?`)
-    .get(SIMULATOR_STORAGE_KEY) as { value: string } | undefined;
+export async function getLatestSimulation(db: AppDb): Promise<SimulationPlan | null> {
+  const row = await db.get<{ value: string }>(`SELECT value FROM app_settings WHERE key = ?`, [SIMULATOR_STORAGE_KEY]);
   if (!row) return null;
   try {
     const parsed = JSON.parse(row.value) as SimulationPlan;
-    return enrichPlanWithLiveJobs(db, parsed);
+    return await enrichPlanWithLiveJobs(db, parsed);
   } catch {
     return null;
   }
 }
 
 export async function runAutomationSimulation(
-  db: Database.Database,
+  db: AppDb,
   params: RunSimulationParams
 ): Promise<SimulationPlan> {
-  const auto = getAutopilotConfig(db);
-  const loc = getLocationById(db, params.locationId);
+  const auto = await getAutopilotConfig(db);
+  const loc = await getLocationById(db, params.locationId);
   const dateIst =
     params.dateIst && /^\d{4}-\d{2}-\d{2}$/.test(params.dateIst)
       ? params.dateIst
@@ -455,17 +454,16 @@ export async function runAutomationSimulation(
     params.rotation ? { ...DEFAULT_TEMPLATE_ROTATION, ...params.rotation } : auto.templateRotation
   );
 
-  const profiles = listSocialProfiles(db);
+  const profiles = await listSocialProfiles(db);
   const enabledProfiles = profiles.filter((p) => p.isEnabled);
   const publicHttpsReady = Boolean(config.appUrl && config.appUrl.startsWith('https://'));
   const simId = `sim_${dateIst}_${crypto.randomBytes(3).toString('hex')}`;
   const usedIdsToday = new Set<string>();
 
-  const prevRunRow = db
-    .prepare(
-      `SELECT summary_json FROM automation_runs WHERE run_type = 'daily_autopilot' AND date_ist < ? ORDER BY date_ist DESC LIMIT 1`
-    )
-    .get(dateIst) as { summary_json: string } | undefined;
+  const prevRunRow = await db.get<{ summary_json: string }>(
+    `SELECT summary_json FROM automation_runs WHERE run_type = 'daily_autopilot' AND date_ist < ? ORDER BY date_ist DESC LIMIT 1`,
+    [dateIst]
+  );
   const previousDayLastId = (() => {
     try {
       return prevRunRow?.summary_json
@@ -677,7 +675,7 @@ export async function runAutomationSimulation(
     ) as Array<'hi' | 'en'>;
     const savedDesign = {
       ...DEFAULT_VIDEO_DESIGN_PREFERENCES,
-      ...getAppSetting<Record<string, unknown>>(db, 'videoDesign', {}),
+      ...(await getAppSetting<Record<string, unknown>>(db, 'videoDesign', {})),
     };
 
     for (const lang of videoLangs) {
@@ -752,7 +750,7 @@ export async function runAutomationSimulation(
 
       let realJobBySign = new Map<string, string>();
       if (renderRealVideos && videoSpecs.length > 0) {
-        const batch = startDailyVideoBatch(db, {
+        const batch = await startDailyVideoBatch(db, {
           date: dateIst,
           locationId: loc.id,
           language: lang,
@@ -782,7 +780,7 @@ export async function runAutomationSimulation(
       }
 
       for (const spec of videoSpecs) {
-        const built = buildRichSlidesForContent(db, {
+        const built = await buildRichSlidesForContent(db, {
           date: dateIst,
           locationId: loc.id,
           contentType: spec.contentType,
@@ -882,9 +880,9 @@ export async function runAutomationSimulation(
     publicHttpsReady
   );
 
-  saveSimulationPlan(db, plan);
+  await saveSimulationPlan(db, plan);
 
-  logAutomationEvent(db, {
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'simulator_run',
     message: `DRY RUN simulation created ${plan.stats.totalSlots} slots (${plan.stats.carouselCount} carousels, ${plan.stats.imageCount} images, ${plan.stats.videoCount} videos) using ${plan.stats.uniqueTemplatesUsed} unique templates.`,
@@ -900,10 +898,10 @@ export async function runAutomationSimulation(
 }
 
 export async function rerollSimulationItem(
-  db: Database.Database,
+  db: AppDb,
   params: { itemId: string; rotation?: Partial<TemplateRotationConfig> }
 ): Promise<SimulationPlan> {
-  const plan = getLatestSimulation(db);
+  const plan = await getLatestSimulation(db);
   if (!plan) {
     throw new Error('No active simulation found. Run a simulation first.');
   }
@@ -967,18 +965,18 @@ export async function rerollSimulationItem(
     };
   });
 
-  const profiles = listSocialProfiles(db);
+  const profiles = await listSocialProfiles(db);
   const publicHttpsReady = Boolean(config.appUrl && config.appUrl.startsWith('https://'));
   const next = recomputePlanStats(
     { ...plan, rotation: effectiveRotation, items },
     profiles.filter((p) => p.isEnabled).length,
     publicHttpsReady
   );
-  saveSimulationPlan(db, next);
+  await saveSimulationPlan(db, next);
   return next;
 }
 
-export function simulateDryRunPublish(db: Database.Database): {
+export async function simulateDryRunPublish(db: AppDb): Promise<{
   plan: SimulationPlan;
   summary: {
     total: number;
@@ -986,12 +984,12 @@ export function simulateDryRunPublish(db: Database.Database): {
     needsSetup: number;
     wouldSkip: number;
   };
-} {
-  const plan = getLatestSimulation(db);
+}> {
+  const plan = await getLatestSimulation(db);
   if (!plan) {
     throw new Error('No active simulation found. Run a simulation first.');
   }
-  const profiles = listSocialProfiles(db);
+  const profiles = await listSocialProfiles(db);
   const profileMap = new Map(profiles.map((p) => [p.id, p]));
   const publicHttpsReady = Boolean(config.appUrl && config.appUrl.startsWith('https://'));
 
@@ -1001,7 +999,8 @@ export function simulateDryRunPublish(db: Database.Database): {
   const virtualCountByPlatform = new Map<SocialPlatform, number>();
   const realCountByAccount = new Map<number, number>();
 
-  const items: SimulationItem[] = plan.items.map((item) => {
+  const items: SimulationItem[] = [];
+  for (const item of plan.items) {
     const profile = item.accountId ? profileMap.get(item.accountId) || null : null;
     const slotCount = profile
       ? realCountByAccount.get(profile.id) || 0
@@ -1045,7 +1044,7 @@ export function simulateDryRunPublish(db: Database.Database): {
       simulatedOk++;
     }
 
-    logAutomationEvent(db, {
+    await logAutomationEvent(db, {
       level: blocker ? 'warn' : 'info',
       category: 'dry_run_simulator',
       accountId: item.accountId,
@@ -1061,13 +1060,13 @@ export function simulateDryRunPublish(db: Database.Database): {
       },
     });
 
-    return {
+    items.push({
       ...item,
       readinessChecks: checks,
       status: nextStatus,
       statusNote: nextNote,
-    };
-  });
+    });
+  }
 
   const nextPlan = recomputePlanStats(
     {
@@ -1079,7 +1078,7 @@ export function simulateDryRunPublish(db: Database.Database): {
     publicHttpsReady
   );
 
-  saveSimulationPlan(db, nextPlan);
+  await saveSimulationPlan(db, nextPlan);
 
   return {
     plan: nextPlan,
@@ -1092,11 +1091,11 @@ export function simulateDryRunPublish(db: Database.Database): {
   };
 }
 
-export function stopSimulationVideoGeneration(
-  db: Database.Database,
+export async function stopSimulationVideoGeneration(
+  db: AppDb,
   onlyJobId?: string
-): { plan: SimulationPlan | null; cancelledCount: number; killedActiveCount: number } {
-  const plan = getLatestSimulation(db);
+): Promise<{ plan: SimulationPlan | null; cancelledCount: number; killedActiveCount: number }> {
+  const plan = await getLatestSimulation(db);
   const jobIds = onlyJobId
     ? [onlyJobId]
     : plan
@@ -1105,7 +1104,7 @@ export function stopSimulationVideoGeneration(
           .filter((id): id is string => Boolean(id))
       : undefined;
 
-  const { cancelledCount, killedActiveCount } = cancelVideoBatchJobs(db, jobIds);
+  const { cancelledCount, killedActiveCount } = await cancelVideoBatchJobs(db, jobIds);
 
   if (plan) {
     const targetSet = jobIds ? new Set(jobIds) : null;
@@ -1127,15 +1126,15 @@ export function stopSimulationVideoGeneration(
         statusNote: 'Stopped by user — click Start Simulation Now to generate again.',
       };
     });
-    const profiles = listSocialProfiles(db);
+    const profiles = await listSocialProfiles(db);
     const publicHttpsReady = Boolean(config.appUrl && config.appUrl.startsWith('https://'));
     const nextPlan = recomputePlanStats(
       { ...plan, items },
       profiles.filter((p) => p.isEnabled).length,
       publicHttpsReady
     );
-    saveSimulationPlan(db, nextPlan);
-    logAutomationEvent(db, {
+    await saveSimulationPlan(db, nextPlan);
+    await logAutomationEvent(db, {
       level: 'warn',
       category: 'simulator_stop',
       message: onlyJobId
@@ -1148,11 +1147,11 @@ export function stopSimulationVideoGeneration(
   return { plan: null, cancelledCount, killedActiveCount };
 }
 
-export function renderSingleSimulationVideo(
-  db: Database.Database,
+export async function renderSingleSimulationVideo(
+  db: AppDb,
   params: { itemId: string }
-): { plan: SimulationPlan; jobId: string } {
-  const plan = getLatestSimulation(db);
+): Promise<{ plan: SimulationPlan; jobId: string }> {
+  const plan = await getLatestSimulation(db);
   if (!plan) {
     throw new Error('No active simulation found. Run a simulation first.');
   }
@@ -1172,7 +1171,7 @@ export function renderSingleSimulationVideo(
     ? Math.max(0, Number(target.signOrNumber.replace('3rashi_', '')) - 1)
     : undefined;
 
-  const { jobId } = enqueueSingleVideoRender(db, {
+  const { jobId } = await enqueueSingleVideoRender(db, {
     date: plan.dateIst,
     locationId: plan.locationId,
     language: videoLang,
@@ -1199,16 +1198,16 @@ export function renderSingleSimulationVideo(
     };
   });
 
-  const profiles = listSocialProfiles(db);
+  const profiles = await listSocialProfiles(db);
   const publicHttpsReady = Boolean(config.appUrl && config.appUrl.startsWith('https://'));
   const nextPlan = recomputePlanStats(
     { ...plan, items },
     profiles.filter((p) => p.isEnabled).length,
     publicHttpsReady
   );
-  saveSimulationPlan(db, nextPlan);
+  await saveSimulationPlan(db, nextPlan);
 
-  logAutomationEvent(db, {
+  await logAutomationEvent(db, {
     level: 'info',
     category: 'simulator_render_item',
     message: `Queued single simulator MP4 render (${jobId}) for ${target.contentType}/${target.signOrNumber} (${videoLang.toUpperCase()}) with #${target.templateCode} (${target.deityName}).`,

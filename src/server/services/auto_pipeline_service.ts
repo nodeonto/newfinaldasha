@@ -1,5 +1,6 @@
 import crypto from 'crypto';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
+import type { DailyPanchangResult } from '../engines/panchang_engine';
 import {
   AnimationPresetId,
   BroadcastReelMeta,
@@ -109,7 +110,7 @@ function resolveBroadcastSubscribeSub(
 }
 
 function buildPanchangSidebarRows(
-  panchang: ReturnType<typeof getOrComputeDailyAstronomy>,
+  panchang: DailyPanchangResult,
   language: 'hi' | 'en'
 ): BroadcastReelMeta['panchangRows'] {
   const sunriseAmPm = formatAmPmTime(panchang.sunriseLocal);
@@ -219,8 +220,8 @@ export function resolveTripleRashiSlugs(inputSlugs?: string[], batchIndex = 0): 
   return [cleaned[0], cleaned[1], cleaned[2]];
 }
 
-export function buildRichSlidesForContent(
-  db: Database.Database,
+export async function buildRichSlidesForContent(
+  db: AppDb,
   params: {
     date: string;
     locationId?: string;
@@ -238,7 +239,7 @@ export function buildRichSlidesForContent(
     brandGroupId?: number | null;
     brandIdentity?: BrandIdentity | null;
   }
-): {
+): Promise<{
   title: string;
   slides: VideoSlideSpec[];
   subtitlesSrt?: string;
@@ -251,14 +252,14 @@ export function buildRichSlidesForContent(
     freshCount: number;
     totalPool: number;
   };
-} {
-  const loc = getLocationById(db, params.locationId);
+}> {
+  const loc = await getLocationById(db, params.locationId);
   const identity =
     params.brandIdentity ||
-    (params.brandGroupId ? getBrandIdentityForGroup(db, params.brandGroupId) : resolveBrandIdentity(null));
+    (params.brandGroupId ? await getBrandIdentityForGroup(db, params.brandGroupId) : resolveBrandIdentity(null));
 
   if (params.contentType === 'dosh_upay') {
-    const built = buildDoshUpayVideoSlides(db, {
+    const built = await buildDoshUpayVideoSlides(db, {
       brandGroupId: params.brandGroupId,
       identity,
       date: params.date,
@@ -283,7 +284,7 @@ export function buildRichSlidesForContent(
   }
 
   if (params.contentType === 'vastu') {
-    const built = buildVastuVideoSlides(db, {
+    const built = await buildVastuVideoSlides(db, {
       brandGroupId: params.brandGroupId,
       identity,
       date: params.date,
@@ -308,7 +309,7 @@ export function buildRichSlidesForContent(
   }
 
   if (params.contentType === 'palmistry') {
-    const built = buildPalmistryVideoSlides(db, {
+    const built = await buildPalmistryVideoSlides(db, {
       brandGroupId: params.brandGroupId,
       identity,
       date: params.date,
@@ -332,10 +333,10 @@ export function buildRichSlidesForContent(
     };
   }
 
-  const panchang = getOrComputeDailyAstronomy(db, params.date, loc.id);
+  const panchang = await getOrComputeDailyAstronomy(db, params.date, loc.id);
   const designPrefs = {
     ...DEFAULT_VIDEO_DESIGN_PREFERENCES,
-    ...getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', {}),
+    ...(await getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', {})),
   };
   const resolvedCtaTagline = identity.ctaTagline
     ? resolveBroadcastCtaTagline(identity.ctaTagline, params.language)
@@ -371,14 +372,11 @@ export function buildRichSlidesForContent(
       params.language === 'hi'
         ? `${params.date} दैनिक वैदिक पंचांग — ${loc.name}`
         : `${params.date} Daily Vedic Panchang — ${loc.name}`;
-    const contentRow = db
-      .prepare(
-        `SELECT script, captions_json, generation_manifest FROM daily_content
-         WHERE date = ? AND location_id = ? AND content_type = 'panchang' AND zodiac_or_number = 'daily' AND language = ?`
-      )
-      .get(params.date, loc.id, params.language) as
-      | { script: string; captions_json?: string; generation_manifest?: string }
-      | undefined;
+    const contentRow = await db.get<{ script: string; captions_json?: string; generation_manifest?: string }>(
+      `SELECT script, captions_json, generation_manifest FROM daily_content
+       WHERE date = ? AND location_id = ? AND content_type = 'panchang' AND zodiac_or_number = 'daily' AND language = ?`,
+      [params.date, loc.id, params.language]
+    );
 
     if (contentRow?.generation_manifest) {
       try {
@@ -398,7 +396,7 @@ export function buildRichSlidesForContent(
         ? 'बुधवार (वर्जित)'
         : 'Wed Caution';
 
-    const panchangHookPick = selectUniquePhrase(db, {
+    const panchangHookPick = await selectUniquePhrase(db, {
       language: params.language,
       category: 'hook',
       seedHex: crypto.createHash('sha256').update(`${params.date}_${loc.id}_panchang_${params.language}_${params.batchIndex ?? 0}_${params.brandGroupId ?? 'global'}`).digest('hex'),
@@ -580,7 +578,7 @@ export function buildRichSlidesForContent(
         ? `${params.date} मूलांक ${num} अंक ज्योतिष (${item.rulingPlanetHindi})`
         : `${params.date} Mulank ${num} Numerology (${item.rulingPlanet})`;
 
-    const numHookPick = selectUniquePhrase(db, {
+    const numHookPick = await selectUniquePhrase(db, {
       language: params.language,
       category: 'hook',
       seedHex: crypto.createHash('sha256').update(`${params.date}_${loc.id}_mulank-${num}_${params.language}_${params.brandGroupId ?? 'global'}`).digest('hex'),
@@ -738,7 +736,7 @@ export function buildRichSlidesForContent(
     defaultHashtags = buildBrandHashtags(['#Numerology', `#Mulank${num}`], identity);
   } else if (params.contentType === 'rashifal' && params.rashiMode === 'triple') {
     const slugs = resolveTripleRashiSlugs(params.tripleSigns, params.batchIndex ?? 0);
-    const weights = getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
+    const weights = await getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
     const rashiList = slugs.map((slug) => {
       const signMeta = RASHIS.find((r) => r.slug === slug) || RASHIS[0];
       return generateDailyRashifalForSign(signMeta.index, panchang, weights);
@@ -754,7 +752,7 @@ export function buildRichSlidesForContent(
       .update(`${params.date}_${loc.id}_${slugs.join('_')}_${params.language}`)
       .digest('hex');
 
-    const hookPick = pickUniqueThreeRashiHook(db, {
+    const hookPick = await pickUniqueThreeRashiHook(db, {
       date: params.date,
       language: params.language,
       signsLabel,
@@ -866,13 +864,13 @@ export function buildRichSlidesForContent(
     const ordinalHi = ['पहली राशि', 'दूसरी राशि', 'तीसरी राशि'];
     const ordinalEn = ['First sign', 'Second sign', 'Third sign'];
 
-    rashiList.forEach((r, idx) => {
-      const contentRow = db
-        .prepare(
-          `SELECT script FROM daily_content
-           WHERE date = ? AND location_id = ? AND content_type = 'rashifal' AND zodiac_or_number = ? AND language = ?`
-        )
-        .get(params.date, loc.id, r.slug, params.language) as { script: string } | undefined;
+    for (let idx = 0; idx < rashiList.length; idx++) {
+      const r = rashiList[idx];
+      const contentRow = await db.get<{ script: string }>(
+        `SELECT script FROM daily_content
+         WHERE date = ? AND location_id = ? AND content_type = 'rashifal' AND zodiac_or_number = ? AND language = ?`,
+        [params.date, loc.id, r.slug, params.language]
+      );
 
       const scriptParts = (contentRow?.script?.split('\n\n') || [])
         .map((p) => p.trim())
@@ -946,7 +944,7 @@ export function buildRichSlidesForContent(
           luckySecondaryValue: String(r.luckyAttributes.luckyNumber),
         },
       });
-    });
+    }
 
     // Slide 5: Actionable 3-Rashi Summary + Platform-Neutral Follow CTA
     const closingHeadline =
@@ -998,21 +996,18 @@ export function buildRichSlidesForContent(
     defaultHashtags = buildBrandHashtags(['#AajKaRashifal', ...rashiList.map((r) => `#${r.name}Rashifal`), '#VedicAstrology'], identity);
   } else {
     const signMeta = RASHIS.find((r) => r.slug === params.signOrNumber) || RASHIS[0];
-    const weights = getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
+    const weights = await getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
     const rashi = generateDailyRashifalForSign(signMeta.index, panchang, weights);
     title =
       params.language === 'hi'
         ? `${rashi.hindiName} राशिफल ${params.date} (${rashi.name})`
         : `${rashi.name} Daily Horoscope ${params.date}`;
 
-    const contentRow = db
-      .prepare(
-        `SELECT script, captions_json, generation_manifest FROM daily_content
-         WHERE date = ? AND location_id = ? AND content_type = 'rashifal' AND zodiac_or_number = ? AND language = ?`
-      )
-      .get(params.date, loc.id, rashi.slug, params.language) as
-      | { script: string; captions_json?: string; generation_manifest?: string }
-      | undefined;
+    const contentRow = await db.get<{ script: string; captions_json?: string; generation_manifest?: string }>(
+      `SELECT script, captions_json, generation_manifest FROM daily_content
+       WHERE date = ? AND location_id = ? AND content_type = 'rashifal' AND zodiac_or_number = ? AND language = ?`,
+      [params.date, loc.id, rashi.slug, params.language]
+    );
 
     const parts = contentRow?.script.split('\n\n') || [];
     if (contentRow?.generation_manifest) {
@@ -1028,7 +1023,7 @@ export function buildRichSlidesForContent(
       .createHash('sha256')
       .update(`${params.date}_${loc.id}_${rashi.slug}_${params.language}_${params.brandGroupId ?? 'global'}`)
       .digest('hex');
-    const singleRashiHookPick = selectUniquePhrase(db, {
+    const singleRashiHookPick = await selectUniquePhrase(db, {
       language: params.language,
       category: 'hook',
       seedHex: singleRashiSeedHex,
@@ -1047,7 +1042,7 @@ export function buildRichSlidesForContent(
         totalPool: singleRashiHookPick.totalCandidates,
       };
     } else if (params.brandGroupId) {
-      const rashiTripleHook = pickUniqueThreeRashiHook(db, {
+      const rashiTripleHook = await pickUniqueThreeRashiHook(db, {
         date: params.date,
         language: params.language,
         signsLabel: params.language === 'hi' ? `${rashi.hindiName} राशि` : rashi.name,
@@ -1239,22 +1234,20 @@ export function buildRichSlidesForContent(
   return { title, slides, subtitlesSrt, defaultCaption: appendFullDisclaimer(defaultCaption || title), defaultHashtags, hookInfo };
 }
 
-export function scheduleVideoToSocialQueue(
-  db: Database.Database,
+export async function scheduleVideoToSocialQueue(
+  db: AppDb,
   params: {
     jobId: string;
     platforms?: SocialPlatform[];
     startDelayMinutes?: number;
   }
-): { scheduledCount: number; skippedReasons: string[] } {
-  const job = db.prepare(`SELECT * FROM render_jobs WHERE job_id = ? AND status = 'COMPLETED'`).get(params.jobId) as
-    | {
-        job_id: string;
-        format: string;
-        input_manifest: string;
-        output_path: string;
-      }
-    | undefined;
+): Promise<{ scheduledCount: number; skippedReasons: string[] }> {
+  const job = await db.get<{
+    job_id: string;
+    format: string;
+    input_manifest: string;
+    output_path: string;
+  }>(`SELECT * FROM render_jobs WHERE job_id = ? AND status = 'COMPLETED'`, [params.jobId]);
   if (!job || !job.output_path) {
     return { scheduledCount: 0, skippedReasons: ['Completed MP4 output not found for job.'] };
   }
@@ -1271,14 +1264,11 @@ export function scheduleVideoToSocialQueue(
   const signOrNumber = manifest.signOrNumber || 'mesh';
   const language = manifest.language || 'hi';
 
-  const contentRow = db
-    .prepare(
-      `SELECT title, captions_json FROM daily_content
-       WHERE date = ? AND location_id = ? AND content_type = ? AND zodiac_or_number = ? AND language = ?`
-    )
-    .get(dateStr, manifest.locationId || 'ludhiana-in', contentType, signOrNumber, language) as
-    | { title: string; captions_json: string }
-    | undefined;
+  const contentRow = await db.get<{ title: string; captions_json: string }>(
+    `SELECT title, captions_json FROM daily_content
+     WHERE date = ? AND location_id = ? AND content_type = ? AND zodiac_or_number = ? AND language = ?`,
+    [dateStr, manifest.locationId || 'ludhiana-in', contentType, signOrNumber, language]
+  );
 
   let captionsObj: Record<string, { caption?: string; hashtags?: string[] }> = {};
   try {
@@ -1287,7 +1277,7 @@ export function scheduleVideoToSocialQueue(
     captionsObj = {};
   }
 
-  const accounts = listPublicSocialAccounts(db);
+  const accounts = await listPublicSocialAccounts(db);
   const targetPlatforms =
     params.platforms && params.platforms.length > 0
       ? params.platforms
@@ -1303,25 +1293,23 @@ export function scheduleVideoToSocialQueue(
       continue;
     }
 
-    const alreadyQueued = db
-      .prepare(
-        `SELECT id FROM social_publish_queue
-         WHERE job_id = ? AND platform = ? AND status IN ('SCHEDULED', 'UPLOADING', 'PUBLISHED') LIMIT 1`
-      )
-      .get(job.job_id, platform);
+    const alreadyQueued = await db.get<{ id: number }>(
+      `SELECT id FROM social_publish_queue
+       WHERE job_id = ? AND platform = ? AND status IN ('SCHEDULED', 'UPLOADING', 'PUBLISHED') LIMIT 1`,
+      [job.job_id, platform]
+    );
     if (alreadyQueued) {
       skippedReasons.push(`${platform}: already queued or published for ${job.job_id}.`);
       continue;
     }
 
     // Stagger post after the latest queued or published post for this platform
-    const latestSlot = db
-      .prepare(
-        `SELECT COALESCE(MAX(scheduled_for_utc), MAX(published_at)) as last_ts
-         FROM social_publish_queue
-         WHERE platform = ? AND status IN ('SCHEDULED', 'UPLOADING', 'PUBLISHED')`
-      )
-      .get(platform) as { last_ts: string | null } | undefined;
+    const latestSlot = await db.get<{ last_ts: string | null }>(
+      `SELECT COALESCE(MAX(scheduled_for_utc), MAX(published_at)) as last_ts
+       FROM social_publish_queue
+       WHERE platform = ? AND status IN ('SCHEDULED', 'UPLOADING', 'PUBLISHED')`,
+      [platform]
+    );
 
     const minSpacingMs = acc.minIntervalMinutes * 60 * 1000;
     const baseMs = Date.now() + (params.startDelayMinutes ?? 1) * 60 * 1000;
@@ -1337,21 +1325,22 @@ export function scheduleVideoToSocialQueue(
     );
     const hashtags = (pCap?.hashtags || ['#Dashamarg', '#VedicAstrology', '#Panchang', '#Rashifal']).join(' ');
 
-    db.prepare(
+    await db.run(
       `INSERT INTO social_publish_queue (
          job_id, platform, content_type, zodiac_or_number, title, caption, hashtags, media_path, format, scheduled_for_utc, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`
-    ).run(
-      job.job_id,
-      platform,
-      contentType,
-      signOrNumber,
-      fallbackTitle,
-      caption,
-      hashtags,
-      job.output_path,
-      job.format,
-      new Date(nextMs).toISOString()
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`,
+      [
+        job.job_id,
+        platform,
+        contentType,
+        signOrNumber,
+        fallbackTitle,
+        caption,
+        hashtags,
+        job.output_path,
+        job.format,
+        new Date(nextMs).toISOString(),
+      ]
     );
     scheduledCount++;
   }
@@ -1360,7 +1349,7 @@ export function scheduleVideoToSocialQueue(
 }
 
 interface QueuedBatchTask {
-  db: Database.Database;
+  db: AppDb;
   jobId: string;
   date: string;
   locationId: string;
@@ -1431,9 +1420,10 @@ function pumpBatchQueue(): void {
     workerPool
       .runInLane('render', async () => {
         try {
-          const statusRow = task.db
-            .prepare(`SELECT status FROM render_jobs WHERE job_id = ?`)
-            .get(task.jobId) as { status: string } | undefined;
+          const statusRow = await task.db.get<{ status: string }>(
+            `SELECT status FROM render_jobs WHERE job_id = ?`,
+            [task.jobId]
+          );
           if (!statusRow || statusRow.status === 'CANCELLED') {
             return;
           }
@@ -1441,26 +1431,26 @@ function pumpBatchQueue(): void {
           // Live check: for scheduled autopilot jobs, cancel if this brand's Auto-Generate switch is paused.
           // Manually triggered Run Pack jobs render immediately even when scheduled Auto-Generate is OFF.
           if (task.brandGroupId && !task.manualTrigger) {
-            const bg = task.db
-              .prepare(`SELECT auto_generate_enabled FROM brand_groups WHERE id = ?`)
-              .get(task.brandGroupId) as { auto_generate_enabled: number } | undefined;
+            const bg = await task.db.get<{ auto_generate_enabled: number }>(
+              `SELECT auto_generate_enabled FROM brand_groups WHERE id = ?`,
+              [task.brandGroupId]
+            );
             if (bg && !bg.auto_generate_enabled) {
-              task.db
-                .prepare(
-                  `UPDATE render_jobs
-                   SET status = 'CANCELLED', error_message = 'Skipped because brand Auto-Generate is paused.', completed_at = datetime('now')
-                   WHERE job_id = ? AND status IN ('PENDING', 'QUEUED')`
-                )
-                .run(task.jobId);
+              await task.db.run(
+                `UPDATE render_jobs
+                 SET status = 'CANCELLED', error_message = 'Skipped because brand Auto-Generate is paused.', completed_at = datetime('now')
+                 WHERE job_id = ? AND status IN ('PENDING', 'QUEUED')`,
+                [task.jobId]
+              );
               return;
             }
           }
 
           const brandIdentity = task.brandGroupId
-            ? getBrandIdentityForGroup(task.db, task.brandGroupId)
+            ? await getBrandIdentityForGroup(task.db, task.brandGroupId)
             : resolveBrandIdentity(null);
 
-          const built = buildRichSlidesForContent(task.db, {
+          const built = await buildRichSlidesForContent(task.db, {
             date: task.date,
             locationId: task.locationId,
             contentType: task.item.contentType,
@@ -1481,9 +1471,10 @@ function pumpBatchQueue(): void {
           }
 
           // Re-check right before starting FFmpeg in case user clicked Stop during slide build
-          const beforeRender = task.db
-            .prepare(`SELECT status FROM render_jobs WHERE job_id = ?`)
-            .get(task.jobId) as { status: string } | undefined;
+          const beforeRender = await task.db.get<{ status: string }>(
+            `SELECT status FROM render_jobs WHERE job_id = ?`,
+            [task.jobId]
+          );
           if (!beforeRender || beforeRender.status === 'CANCELLED') {
             return;
           }
@@ -1515,9 +1506,10 @@ function pumpBatchQueue(): void {
           });
 
           if (task.autoQueueMultiAccount) {
-            const jobRow = task.db
-              .prepare(`SELECT output_path, status FROM render_jobs WHERE job_id = ?`)
-              .get(task.jobId) as { output_path: string | null; status: string } | undefined;
+            const jobRow = await task.db.get<{ output_path: string | null; status: string }>(
+              `SELECT output_path, status FROM render_jobs WHERE job_id = ?`,
+              [task.jobId]
+            );
             if (jobRow?.status === 'COMPLETED' && jobRow.output_path) {
               const { queueVideoToMatchingAccounts } = await import('./autopilot_service');
               const captionText = built.slides
@@ -1525,7 +1517,7 @@ function pumpBatchQueue(): void {
                 .filter(Boolean)
                 .slice(0, 2)
                 .join(' — ');
-              queueVideoToMatchingAccounts(task.db, {
+              await queueVideoToMatchingAccounts(task.db, {
                 jobId: task.jobId,
                 contentType: task.item.contentType,
                 signOrNumber: task.item.signOrNumber,
@@ -1544,12 +1536,13 @@ function pumpBatchQueue(): void {
               });
             }
           } else if (task.autoQueueSocial) {
-            scheduleVideoToSocialQueue(task.db, { jobId: task.jobId, startDelayMinutes: 2 });
+            await scheduleVideoToSocialQueue(task.db, { jobId: task.jobId, startDelayMinutes: 2 });
           }
         } catch (err) {
-          const checkRow = task.db
-            .prepare(`SELECT status FROM render_jobs WHERE job_id = ?`)
-            .get(task.jobId) as { status: string } | undefined;
+          const checkRow = await task.db.get<{ status: string }>(
+            `SELECT status FROM render_jobs WHERE job_id = ?`,
+            [task.jobId]
+          );
           if (checkRow?.status !== 'CANCELLED') {
             logStructured('error', 'daily_batch_render_failed', {
               jobId: task.jobId,
@@ -1567,17 +1560,18 @@ function pumpBatchQueue(): void {
   }
 }
 
-export function cancelBrandBatchJobs(db: Database.Database, brandGroupId: number): { cancelledCount: number; killedActiveCount: number } {
+export async function cancelBrandBatchJobs(
+  db: AppDb,
+  brandGroupId: number
+): Promise<{ cancelledCount: number; killedActiveCount: number }> {
   const jobIds: string[] = [];
   for (const t of pendingBatchTasks) {
     if (t.brandGroupId === brandGroupId) jobIds.push(t.jobId);
   }
-  const dbRows = db
-    .prepare(
-      `SELECT job_id, input_manifest FROM render_jobs
-       WHERE job_type = 'daily_auto_video' AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
-    )
-    .all() as Array<{ job_id: string; input_manifest: string }>;
+  const dbRows = await db.all<{ job_id: string; input_manifest: string }>(
+    `SELECT job_id, input_manifest FROM render_jobs
+     WHERE job_type = 'daily_auto_video' AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
+  );
   for (const r of dbRows) {
     try {
       const m = JSON.parse(r.input_manifest || '{}') as { brandGroupId?: number | null };
@@ -1593,16 +1587,14 @@ export function cancelBrandBatchJobs(db: Database.Database, brandGroupId: number
 }
 
 /**
- * Re-queues any unstarted daily_auto_video jobs stored in SQLite after a server restart.
+ * Re-queues any unstarted daily_auto_video jobs stored in the database after a server restart.
  */
-export function recoverQueuedRenderJobs(db: Database.Database): number {
-  const rows = db
-    .prepare(
-      `SELECT job_id, format, input_manifest FROM render_jobs
-       WHERE job_type = 'daily_auto_video' AND status IN ('QUEUED', 'PENDING')
-       ORDER BY id ASC LIMIT 60`
-    )
-    .all() as Array<{ job_id: string; format: VideoFormat; input_manifest: string }>;
+export async function recoverQueuedRenderJobs(db: AppDb): Promise<number> {
+  const rows = await db.all<{ job_id: string; format: VideoFormat; input_manifest: string }>(
+    `SELECT job_id, format, input_manifest FROM render_jobs
+     WHERE job_type = 'daily_auto_video' AND status IN ('QUEUED', 'PENDING')
+     ORDER BY id ASC LIMIT 60`
+  );
 
   let recovered = 0;
   for (const row of rows) {
@@ -1677,7 +1669,10 @@ export function recoverQueuedRenderJobs(db: Database.Database): number {
   return recovered;
 }
 
-export function cancelVideoBatchJobs(db: Database.Database, jobIds?: string[]): { cancelledCount: number; killedActiveCount: number } {
+export async function cancelVideoBatchJobs(
+  db: AppDb,
+  jobIds?: string[]
+): Promise<{ cancelledCount: number; killedActiveCount: number }> {
   const targetSet = jobIds && jobIds.length > 0 ? new Set(jobIds) : null;
   let killedActiveCount = 0;
 
@@ -1688,14 +1683,14 @@ export function cancelVideoBatchJobs(db: Database.Database, jobIds?: string[]): 
       }
     }
     let cancelledCount = 0;
-    const stmt = db.prepare(
-      `UPDATE render_jobs
-       SET status = 'CANCELLED', error_message = 'Stopped by user.', completed_at = datetime('now')
-       WHERE job_id = ? AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
-    );
     for (const id of targetSet) {
       queuedJobIds.delete(id);
-      const info = stmt.run(id);
+      const info = await db.run(
+        `UPDATE render_jobs
+         SET status = 'CANCELLED', error_message = 'Stopped by user.', completed_at = datetime('now')
+         WHERE job_id = ? AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`,
+        [id]
+      );
       cancelledCount += info.changes;
       if (abortRenderJobProcess(id)) killedActiveCount++;
     }
@@ -1703,29 +1698,25 @@ export function cancelVideoBatchJobs(db: Database.Database, jobIds?: string[]): 
   }
 
   // Cancel all active/queued daily_auto_video jobs
-  const activeRows = db
-    .prepare(
-      `SELECT job_id FROM render_jobs
-       WHERE job_type = 'daily_auto_video' AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
-    )
-    .all() as Array<{ job_id: string }>;
+  const activeRows = await db.all<{ job_id: string }>(
+    `SELECT job_id FROM render_jobs
+     WHERE job_type = 'daily_auto_video' AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
+  );
   pendingBatchTasks.length = 0;
   queuedJobIds.clear();
-  const info = db
-    .prepare(
-      `UPDATE render_jobs
-       SET status = 'CANCELLED', error_message = 'Stopped by user.', completed_at = datetime('now')
-       WHERE job_type = 'daily_auto_video' AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
-    )
-    .run();
+  const info = await db.run(
+    `UPDATE render_jobs
+     SET status = 'CANCELLED', error_message = 'Stopped by user.', completed_at = datetime('now')
+     WHERE job_type = 'daily_auto_video' AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
+  );
   for (const row of activeRows) {
     if (abortRenderJobProcess(row.job_id)) killedActiveCount++;
   }
   return { cancelledCount: info.changes, killedActiveCount };
 }
 
-export function enqueueSingleVideoRender(
-  db: Database.Database,
+export async function enqueueSingleVideoRender(
+  db: AppDb,
   params: {
     date: string;
     locationId?: string;
@@ -1742,18 +1733,18 @@ export function enqueueSingleVideoRender(
     voiceSpeed?: number;
     dryRun?: boolean;
   }
-): { jobId: string; status: string } {
-  const loc = getLocationById(db, params.locationId);
+): Promise<{ jobId: string; status: string }> {
+  const loc = await getLocationById(db, params.locationId);
   const format: VideoFormat = params.format || 'vertical';
   const savedDesign = {
     ...DEFAULT_VIDEO_DESIGN_PREFERENCES,
-    ...getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', {}),
+    ...(await getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', {})),
   };
   const resolvedTemplate = resolveVideoTemplate(params.templateId);
   const resolvedAnim = resolveAnimationPreset(
     params.animationPresetId || savedDesign.currentAnimationId || savedDesign.defaultAnimationId
   );
-  const voiceCfg = getAppSetting<{
+  const voiceCfg = await getAppSetting<{
     provider?: VoiceProviderId;
     speed?: number;
     pitch?: number;
@@ -1764,7 +1755,7 @@ export function enqueueSingleVideoRender(
   const voicePitch = voiceCfg.pitch ?? 0;
   const voiceTone = voiceCfg.tone ?? 'energetic_hook';
 
-  generateFullDailySuite(db, {
+  await generateFullDailySuite(db, {
     date: params.date,
     locationId: loc.id,
     languages: [params.language],
@@ -1793,10 +1784,11 @@ export function enqueueSingleVideoRender(
     autoQueueSocial: false,
   };
 
-  db.prepare(
+  await db.run(
     `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-     VALUES (?, 'daily_auto_video', 'QUEUED', 0, ?, ?, ?)`
-  ).run(jobId, format, resolvedTemplate.name, JSON.stringify(manifest));
+     VALUES (?, 'daily_auto_video', 'QUEUED', 0, ?, ?, ?)`,
+    [jobId, format, resolvedTemplate.name, JSON.stringify(manifest)]
+  );
 
   pendingBatchTasks.push({
     db,
@@ -1830,8 +1822,8 @@ export function enqueueSingleVideoRender(
   return { jobId, status: 'QUEUED' };
 }
 
-export function startDailyVideoBatch(
-  db: Database.Database,
+export async function startDailyVideoBatch(
+  db: AppDb,
   params: {
     date: string;
     locationId?: string;
@@ -1864,13 +1856,13 @@ export function startDailyVideoBatch(
     targetAccountIds?: number[];
     manualTrigger?: boolean;
   }
-): { batchId: string; jobIds: string[]; status: string; assignedTemplates: Record<string, VideoTemplateId> } {
-  const loc = getLocationById(db, params.locationId);
+): Promise<{ batchId: string; jobIds: string[]; status: string; assignedTemplates: Record<string, VideoTemplateId> }> {
+  const loc = await getLocationById(db, params.locationId);
   const language = params.language || 'hi';
   const format: VideoFormat = params.format || 'vertical';
   const savedDesign = {
     ...DEFAULT_VIDEO_DESIGN_PREFERENCES,
-    ...getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', {}),
+    ...(await getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', {})),
   };
   const resolvedTemplate = resolveVideoTemplate(
     params.templateId || params.themeName || resolveDefaultTemplateForFormat(savedDesign, format)
@@ -1880,7 +1872,7 @@ export function startDailyVideoBatch(
   );
   const themeName = resolvedTemplate.name;
   const frameStyle = params.frameStyle ?? resolvedTemplate.defaultFrameStyle;
-  const voiceCfg = getAppSetting<{
+  const voiceCfg = await getAppSetting<{
     provider?: VoiceProviderId;
     speed?: number;
     pitch?: number;
@@ -1892,7 +1884,7 @@ export function startDailyVideoBatch(
   const voiceProvider: VoiceProviderId = params.voiceProvider || voiceCfg.provider || 'edge_neural_swara';
 
   // Ensure today's astronomy, unique scripts & captions exist first
-  generateFullDailySuite(db, {
+  await generateFullDailySuite(db, {
     date: params.date,
     locationId: loc.id,
     languages: [language],
@@ -2026,10 +2018,11 @@ export function startDailyVideoBatch(
       targetAccountIds: params.targetAccountIds,
       manualTrigger: Boolean(params.manualTrigger),
     };
-    db.prepare(
+    await db.run(
       `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-       VALUES (?, 'daily_auto_video', 'QUEUED', 0, ?, ?, ?)`
-    ).run(jobId, format, itemTpl.name, JSON.stringify(manifest));
+       VALUES (?, 'daily_auto_video', 'QUEUED', 0, ?, ?, ?)`,
+      [jobId, format, itemTpl.name, JSON.stringify(manifest)]
+    );
     queuedSpecs.push({
       jobId,
       item,
@@ -2075,20 +2068,14 @@ export function startDailyVideoBatch(
   return { batchId, jobIds: queuedSpecs.map((q) => q.jobId), status: 'QUEUED', assignedTemplates };
 }
 
-export async function processDueSocialQueue(db: Database.Database, limit = 5): Promise<{
+export async function processDueSocialQueue(db: AppDb, limit = 5): Promise<{
   processed: number;
   published: number;
   rescheduled: number;
   failed: number;
 }> {
   const nowIso = new Date().toISOString();
-  const dueRows = db
-    .prepare(
-      `SELECT * FROM social_publish_queue
-       WHERE status = 'SCHEDULED' AND scheduled_for_utc <= ?
-       ORDER BY scheduled_for_utc ASC LIMIT ?`
-    )
-    .all(nowIso, limit) as Array<{
+  const dueRows = await db.all<{
     id: number;
     account_id?: number | null;
     job_id: string;
@@ -2099,14 +2086,19 @@ export async function processDueSocialQueue(db: Database.Database, limit = 5): P
     media_path: string;
     format: string;
     attempts: number;
-  }>;
+  }>(
+    `SELECT * FROM social_publish_queue
+     WHERE status = 'SCHEDULED' AND scheduled_for_utc <= ?
+     ORDER BY scheduled_for_utc ASC LIMIT ?`,
+    [nowIso, limit]
+  );
 
   let published = 0;
   let rescheduled = 0;
   let failed = 0;
 
   for (const row of dueRows) {
-    const check = validatePublishCompliance(db, {
+    const check = await validatePublishCompliance(db, {
       platform: row.platform,
       accountId: row.account_id ?? null,
       jobId: row.job_id,
@@ -2117,22 +2109,21 @@ export async function processDueSocialQueue(db: Database.Database, limit = 5): P
     if (!check.allowed) {
       if (check.retryAfterMinutes && check.retryAfterMinutes > 0) {
         const nextTs = new Date(Date.now() + check.retryAfterMinutes * 60 * 1000).toISOString();
-        db.prepare(`UPDATE social_publish_queue SET scheduled_for_utc = ?, error_message = ? WHERE id = ?`).run(
-          nextTs,
-          check.reason || 'Paced by anti-spam interval',
-          row.id
+        await db.run(
+          `UPDATE social_publish_queue SET scheduled_for_utc = ?, error_message = ? WHERE id = ?`,
+          [nextTs, check.reason || 'Paced by anti-spam interval', row.id]
         );
         rescheduled++;
       } else {
-        db.prepare(`UPDATE social_publish_queue SET status = 'SKIPPED_CAP', error_message = ? WHERE id = ?`).run(
-          check.reason || 'Skipped by compliance rule',
-          row.id
+        await db.run(
+          `UPDATE social_publish_queue SET status = 'SKIPPED_CAP', error_message = ? WHERE id = ?`,
+          [check.reason || 'Skipped by compliance rule', row.id]
         );
       }
       continue;
     }
 
-    db.prepare(`UPDATE social_publish_queue SET status = 'UPLOADING', attempts = attempts + 1 WHERE id = ?`).run(row.id);
+    await db.run(`UPDATE social_publish_queue SET status = 'UPLOADING', attempts = attempts + 1 WHERE id = ?`, [row.id]);
     try {
       const res = await publishVideoToPlatform(db, {
         platform: row.platform,
@@ -2143,25 +2134,28 @@ export async function processDueSocialQueue(db: Database.Database, limit = 5): P
         mediaPath: row.media_path,
         format: row.format,
       });
-      db.prepare(
+      await db.run(
         `UPDATE social_publish_queue
          SET status = 'PUBLISHED', remote_post_id = ?, remote_url = ?, error_message = NULL, published_at = ?
-         WHERE id = ?`
-      ).run(res.remotePostId, res.remoteUrl, new Date().toISOString(), row.id);
+         WHERE id = ?`,
+        [res.remotePostId, res.remoteUrl, new Date().toISOString(), row.id]
+      );
       published++;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const nextAttempts = row.attempts + 1;
       if (nextAttempts < 3) {
         const retryAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-        db.prepare(`UPDATE social_publish_queue SET status = 'SCHEDULED', scheduled_for_utc = ?, error_message = ? WHERE id = ?`).run(
-          retryAt,
-          msg,
-          row.id
+        await db.run(
+          `UPDATE social_publish_queue SET status = 'SCHEDULED', scheduled_for_utc = ?, error_message = ? WHERE id = ?`,
+          [retryAt, msg, row.id]
         );
         rescheduled++;
       } else {
-        db.prepare(`UPDATE social_publish_queue SET status = 'FAILED', error_message = ? WHERE id = ?`).run(msg, row.id);
+        await db.run(
+          `UPDATE social_publish_queue SET status = 'FAILED', error_message = ? WHERE id = ?`,
+          [msg, row.id]
+        );
         failed++;
       }
     }

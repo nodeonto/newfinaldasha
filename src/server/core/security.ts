@@ -4,7 +4,7 @@ import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import path from 'path';
 import { config } from '../config';
-import { getDb } from '../db/database';
+import { getAppDb } from '../db/database';
 import { logStructured } from './logger';
 
 export interface AuthUser {
@@ -58,11 +58,12 @@ export function issueAccessToken(user: AuthUser): string {
   );
 }
 
-export function issueRefreshToken(userId: number): { rawToken: string; expiresAt: string } {
+export async function issueRefreshToken(userId: number): Promise<{ rawToken: string; expiresAt: string }> {
   const rawToken = crypto.randomBytes(48).toString('hex');
   const expiresAt = new Date(Date.now() + config.refreshTokenTtlDays * 24 * 3600 * 1000).toISOString();
-  const db = getDb();
-  db.prepare(`INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES (?, ?, ?)`).run(
+  const db = getAppDb();
+  await db.run(
+    `INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES (?, ?, ?)`,
     userId,
     hashToken(rawToken),
     expiresAt
@@ -70,18 +71,20 @@ export function issueRefreshToken(userId: number): { rawToken: string; expiresAt
   return { rawToken, expiresAt };
 }
 
-export function revokeRefreshToken(rawToken: string): void {
-  const db = getDb();
-  db.prepare(
-    `UPDATE refresh_tokens SET revoked_at = datetime('now') WHERE token_hash = ? AND revoked_at IS NULL`
-  ).run(hashToken(rawToken));
+export async function revokeRefreshToken(rawToken: string): Promise<void> {
+  const db = getAppDb();
+  await db.run(
+    `UPDATE refresh_tokens SET revoked_at = datetime('now') WHERE token_hash = ? AND revoked_at IS NULL`,
+    hashToken(rawToken)
+  );
 }
 
-export function revokeAllUserRefreshTokens(userId: number): void {
-  const db = getDb();
-  db.prepare(
-    `UPDATE refresh_tokens SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`
-  ).run(userId);
+export async function revokeAllUserRefreshTokens(userId: number): Promise<void> {
+  const db = getAppDb();
+  await db.run(
+    `UPDATE refresh_tokens SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`,
+    userId
+  );
 }
 
 export function parseCookies(req: Request): Record<string, string> {
@@ -140,7 +143,7 @@ export function resolveConfinedPath(baseDir: string, targetPath: string): string
   return resolvedTarget;
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
   const authHeader = req.headers.authorization;
   const cookies = parseCookies(req);
   const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : cookies.dashamarg_access;
@@ -157,12 +160,14 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
       fullName: string;
       role: 'admin' | 'editor';
     };
-    const db = getDb();
-    const user = db
-      .prepare('SELECT id, email, full_name, role, is_active FROM users WHERE id = ?')
-      .get(decoded.sub) as
-      | { id: number; email: string; full_name: string; role: 'admin' | 'editor'; is_active: number }
-      | undefined;
+    const db = getAppDb();
+    const user = await db.get<{
+      id: number;
+      email: string;
+      full_name: string;
+      role: 'admin' | 'editor';
+      is_active: number;
+    }>('SELECT id, email, full_name, role, is_active FROM users WHERE id = ?', decoded.sub);
     if (!user || !user.is_active) {
       res.status(401).json({ error: 'Account inactive or not found.' });
       return;
@@ -232,18 +237,31 @@ export function csrfOriginGuard(req: Request, res: Response, next: NextFunction)
   res.status(403).json({ error: 'Cross-site request rejected by CSRF origin guard.' });
 }
 
-export function recordAuditLog(
+export async function recordAuditLog(
   userId: number | null,
   action: string,
   resourceType: string,
   resourceId: string | null,
   metadata: Record<string, unknown> = {}
-): void {
-  const db = getDb();
-  db.prepare(
-    `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, metadata)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(userId, action, resourceType, resourceId, JSON.stringify(metadata));
+): Promise<void> {
+  try {
+    const db = getAppDb();
+    await db.run(
+      `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+      userId,
+      action,
+      resourceType,
+      resourceId,
+      JSON.stringify(metadata)
+    );
+  } catch (err) {
+    logStructured('warn', 'audit_log_write_failed', {
+      action,
+      resourceType,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
   logStructured('info', 'audit', { userId, action, resourceType, resourceId });
 }
 

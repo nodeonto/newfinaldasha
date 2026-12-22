@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
+import { createSqliteAppDb, type AppDb } from '../src/server/db/app_db';
 import { initSchema } from '../src/server/db/database';
 import { INITIAL_KNOWLEDGE_LIBRARY } from '../src/server/db/seed_knowledge';
 import { generateCarouselOrImageDeck } from '../src/server/engines/carousel_engine';
@@ -19,16 +20,18 @@ import {
 import { getEphemerisBackendStatus, runEphemerisCrossValidation } from '../src/server/engines/ephemeris_backend';
 import { generateSpokenVoiceover, VoiceProviderUnavailableError } from '../src/server/engines/voice_engine';
 
-function createTempDb(): { db: Database.Database; cleanup: () => void } {
+function createTempDb(): { rawDb: Database.Database; db: AppDb; cleanup: () => void } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dashamarg-auto-test-'));
   const dbPath = path.join(tmpDir, 'test.db');
-  const db = new Database(dbPath);
-  initSchema(db);
-  db.prepare(
-    `INSERT OR IGNORE INTO locations (id, name, state, country, latitude, longitude, elevation, timezone, is_default)
-     VALUES ('ludhiana-in', 'Ludhiana', 'Punjab', 'India', 30.900965, 75.857277, 247, 'Asia/Kolkata', 1)`
-  ).run();
-  const insertKnowledge = db.prepare(
+  const rawDb = new Database(dbPath);
+  initSchema(rawDb);
+  rawDb
+    .prepare(
+      `INSERT OR IGNORE INTO locations (id, name, state, country, latitude, longitude, elevation, timezone, is_default)
+       VALUES ('ludhiana-in', 'Ludhiana', 'Punjab', 'India', 30.900965, 75.857277, 247, 'Asia/Kolkata', 1)`
+    )
+    .run();
+  const insertKnowledge = rawDb.prepare(
     `INSERT OR IGNORE INTO knowledge_entries (
        entry_key, topic_category, language, title, subtitle, slides_json, caption, hashtags_json, is_active
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
@@ -46,9 +49,10 @@ function createTempDb(): { db: Database.Database; cleanup: () => void } {
     );
   }
   return {
-    db,
+    rawDb,
+    db: createSqliteAppDb(rawDb),
     cleanup: () => {
-      db.close();
+      rawDb.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     },
   };
@@ -153,7 +157,7 @@ test('Multi-account routing, duplicate blocking, emergency stop, approval gate, 
   const { db, cleanup } = createTempDb();
   const createdFiles: string[] = [];
   try {
-    const igHi = upsertSocialProfile(db, {
+    const igHi = await upsertSocialProfile(db, {
       platform: 'instagram',
       accountLabel: 'Insta Hindi',
       handle: '@dashamarg_hi',
@@ -170,7 +174,7 @@ test('Multi-account routing, duplicate blocking, emergency stop, approval gate, 
       tosComplianceAck: true,
       credentials: { igUserId: '123456', accessToken: 'test_token_hi' },
     });
-    const igEn = upsertSocialProfile(db, {
+    const igEn = await upsertSocialProfile(db, {
       platform: 'instagram',
       accountLabel: 'Insta English',
       handle: '@dashamarg_en',
@@ -199,25 +203,25 @@ test('Multi-account routing, duplicate blocking, emergency stop, approval gate, 
     });
     createdFiles.push(...deckHi.filePaths);
 
-    saveAutopilotConfig(db, { enabled: true, emergencyStop: false, dryRun: true, requireManualApproval: true });
+    await saveAutopilotConfig(db, { enabled: true, emergencyStop: false, dryRun: true, requireManualApproval: true });
 
-    const q1 = queueDeckToMatchingAccounts(db, { deckId: deckHi.id, dateIst: '2026-12-18' });
+    const q1 = await queueDeckToMatchingAccounts(db, { deckId: deckHi.id, dateIst: '2026-12-18' });
     assert.equal(q1.scheduledCount, 1, 'Hindi deck must route only to Hindi IG account');
 
     // Confirm duplicate hash blocks second enqueue
-    const q2 = queueDeckToMatchingAccounts(db, { deckId: deckHi.id, dateIst: '2026-12-18' });
+    const q2 = await queueDeckToMatchingAccounts(db, { deckId: deckHi.id, dateIst: '2026-12-18' });
     assert.equal(q2.scheduledCount, 0);
     assert.equal(q2.skippedReasons.length, 1);
 
-    const row = db
-      .prepare(`SELECT id, account_id, approval_status FROM social_publish_queue LIMIT 1`)
-      .get() as { id: number; account_id: number; approval_status: string };
+    const row = (await db.get<{ id: number; account_id: number; approval_status: string }>(
+      `SELECT id, account_id, approval_status FROM social_publish_queue LIMIT 1`
+    ))!;
     assert.equal(row.account_id, igHi.id);
     assert.notEqual(row.account_id, igEn.id);
     assert.equal(row.approval_status, 'pending_review');
 
     // Force due immediately
-    db.prepare(`UPDATE social_publish_queue SET scheduled_for_utc = datetime('now', '-5 minutes') WHERE id = ?`).run(row.id);
+    await db.run(`UPDATE social_publish_queue SET scheduled_for_utc = datetime('now', '-5 minutes') WHERE id = ?`, row.id);
 
     // Unapproved item must be held when manual approval is required
     const held = await processAutopilotQueue(db, { limit: 5, ignoreWindowForManualTest: true });
@@ -225,13 +229,13 @@ test('Multi-account routing, duplicate blocking, emergency stop, approval gate, 
     assert.equal(held.dryRunSimulated, 0);
 
     // Emergency Stop must block even approved items
-    db.prepare(`UPDATE social_publish_queue SET approval_status = 'approved' WHERE id = ?`).run(row.id);
-    saveAutopilotConfig(db, { emergencyStop: true });
+    await db.run(`UPDATE social_publish_queue SET approval_status = 'approved' WHERE id = ?`, row.id);
+    await saveAutopilotConfig(db, { emergencyStop: true });
     const stopped = await processAutopilotQueue(db, { limit: 5, ignoreWindowForManualTest: true });
     assert.equal(stopped.blockedEmergencyStop, true);
 
     // Clearing Emergency Stop allows Dry Run simulation with zero live network calls
-    saveAutopilotConfig(db, { emergencyStop: false, enabled: true, dryRun: true });
+    await saveAutopilotConfig(db, { emergencyStop: false, enabled: true, dryRun: true });
     const sim = await processAutopilotQueue(db, { limit: 5, ignoreWindowForManualTest: true });
     assert.equal(sim.dryRunSimulated, 1);
     assert.equal(sim.published, 0);

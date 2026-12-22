@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import sharp, { OverlayOptions } from 'sharp';
 import {
   buildBroadcastBackdropDecorSvg,
@@ -736,12 +736,12 @@ function findDeityImageAsset(deityKey: BroadcastDeityKey): string | null {
   return cachedDeityAssetMap.get(prefix) || null;
 }
 
-export function resolveBroadcastAnchorPath(
-  db?: Database.Database | null,
+export async function resolveBroadcastAnchorPath(
+  db?: AppDb | null,
   presenterAssetId?: number | null,
   deityKey?: BroadcastDeityKey | null,
   options?: { templateId?: string | null; isVastu?: boolean }
-): { filePath: string; isCustomUpload: boolean } | null {
+): Promise<{ filePath: string; isCustomUpload: boolean } | null> {
   const useVastu = Boolean(options?.isVastu) || String(options?.templateId || '').startsWith('vs_');
   if (useVastu) {
     const vastuPath = findVastuImageAsset(deityKey || 'ganesh');
@@ -752,9 +752,7 @@ export function resolveBroadcastAnchorPath(
   let effectiveId = presenterAssetId ?? null;
   if (effectiveId === null && db) {
     try {
-      const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('videoDesign') as
-        | { value: string }
-        | undefined;
+      const row = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', 'videoDesign');
       if (row) {
         const parsed = JSON.parse(row.value) as { presenterAssetId?: number | null };
         if (typeof parsed.presenterAssetId === 'number') {
@@ -767,9 +765,10 @@ export function resolveBroadcastAnchorPath(
   }
 
   if (effectiveId && db) {
-    const row = db
-      .prepare(`SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'presenter_portrait'`)
-      .get(effectiveId) as { file_path: string } | undefined;
+    const row = await db.get<{ file_path: string }>(
+      `SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'presenter_portrait'`,
+      effectiveId
+    );
     if (row) {
       const confined = resolveConfinedPath(config.brandingDir, row.file_path);
       if (confined && fs.existsSync(confined)) {
@@ -1252,7 +1251,7 @@ export async function renderBroadcastCenterpieceBuffer(params: {
   width: number;
   height: number;
   template: VideoTemplateConfig;
-  db?: Database.Database | null;
+  db?: AppDb | null;
   presenterAssetId?: number | null;
   presenterPath?: string | null;
   isVastu?: boolean;
@@ -1292,7 +1291,7 @@ export async function renderBroadcastCenterpieceBuffer(params: {
   const explicitPath = !useVastu && params.presenterPath && fs.existsSync(params.presenterPath) ? params.presenterPath : null;
   const resolved = explicitPath
     ? { filePath: explicitPath, isCustomUpload: true }
-    : resolveBroadcastAnchorPath(params.db, useVastu ? null : params.presenterAssetId, params.template.deityKey, {
+    : await resolveBroadcastAnchorPath(params.db, useVastu ? null : params.presenterAssetId, params.template.deityKey, {
         templateId: params.template.id,
         isVastu: useVastu,
       });

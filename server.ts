@@ -34,7 +34,17 @@ import {
   savePendingYouTubeResult,
 } from './src/server/core/oauth_helpers';
 import { PLATFORM_POLICIES, saveSocialAccountConfig } from './src/server/engines/social_publisher';
-import { getDb } from './src/server/db/database';
+import { isPostgresConfigured } from './src/db/index.ts';
+import { createSqliteAppDb } from './src/server/db/app_db';
+import {
+  ensureAllBrandsAndExpansionSeeded,
+  getActiveAppDbKind,
+  getAppDb,
+  getDb,
+  initPostgresSchema,
+  setActiveAppDbEngine,
+} from './src/server/db/database';
+import { getDatabaseBackendPreference } from './src/server/services/database_backend_service';
 import { createApiRouter } from './src/server/api/routes';
 import { getAutopilotConfig } from './src/server/services/autopilot_service';
 import { startAutomationScheduler } from './src/server/services/factory_service';
@@ -43,7 +53,29 @@ import { detectVoiceProviders } from './src/server/engines/voice_engine';
 
 async function bootstrap() {
   ensureStorageDirectories();
-  const db = getDb();
+  const sqliteBootstrap = createSqliteAppDb(getDb());
+  const savedPref = await getDatabaseBackendPreference(sqliteBootstrap);
+  const envPreferPostgres = process.env.DATABASE_BACKEND === 'postgres';
+  const targetEngine = envPreferPostgres || savedPref.mode === 'postgres' ? 'postgres' : 'sqlite';
+
+  if (targetEngine === 'postgres' && isPostgresConfigured()) {
+    try {
+      const pgDb = setActiveAppDbEngine('postgres');
+      await initPostgresSchema(pgDb);
+      logStructured('info', 'database_engine_active', { engine: 'postgres' });
+    } catch (err) {
+      setActiveAppDbEngine('sqlite');
+      logStructured('warn', 'postgres_boot_fallback_to_sqlite', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  } else {
+    setActiveAppDbEngine('sqlite');
+    logStructured('info', 'database_engine_active', { engine: 'sqlite' });
+  }
+
+  const db = getAppDb();
+  await ensureAllBrandsAndExpansionSeeded(db);
   if (config.socialEncryptionKeyIsEphemeral) {
     logStructured('warn', 'ephemeral_encryption_key', {
       message: 'SOCIAL_CREDENTIALS_ENCRYPTION_KEY is not set; stored social tokens may become unreadable after restart. Set a persistent key in .env on your VPS.',
@@ -55,7 +87,7 @@ async function bootstrap() {
       (p) => (p.id === 'piper_local' || p.id === 'espeak_ng') && p.available
     );
     if (!hasLocalSpeech) {
-      const savedTtsMode = getAutopilotConfig(db).ttsMode;
+      const savedTtsMode = (await getAutopilotConfig(db)).ttsMode;
       const effectiveMode = savedTtsMode === 'local_only' ? 'hybrid' : savedTtsMode;
       config.ttsMode = effectiveMode;
       logStructured('warn', 'tts_mode_fallback_no_local_binary', {
@@ -65,48 +97,42 @@ async function bootstrap() {
       });
     }
   }
-  startAutomationScheduler(db);
+  startAutomationScheduler(() => getAppDb());
 
   // Worker recovery: any jobs left RUNNING during an unexpected server crash are cleanly marked FAILED
-  const stale = db
-    .prepare(
-      `UPDATE render_jobs
-       SET status = 'FAILED', error_message = 'Recovered stale job after worker restart.', completed_at = datetime('now')
-       WHERE status IN ('RUNNING', 'PENDING')`
-    )
-    .run();
+  const stale = await db.run(
+    `UPDATE render_jobs
+     SET status = 'FAILED', error_message = 'Recovered stale job after worker restart.', completed_at = datetime('now')
+     WHERE status IN ('RUNNING', 'PENDING')`
+  );
   if (stale.changes > 0) {
     logStructured('warn', 'worker_recovery', { recoveredStaleJobs: stale.changes });
   }
   // Orphaned manual/test QUEUED jobs from prior process will not auto-resume, mark FAILED clearly
-  const orphanedTestQueued = db
-    .prepare(
-      `UPDATE render_jobs
-       SET status = 'FAILED', error_message = 'Server restarted before MP4 render started — please re-run Render Real MP4.', completed_at = datetime('now')
-       WHERE status = 'QUEUED' AND job_type != 'daily_auto_video'`
-    )
-    .run();
+  const orphanedTestQueued = await db.run(
+    `UPDATE render_jobs
+     SET status = 'FAILED', error_message = 'Server restarted before MP4 render started — please re-run Render Real MP4.', completed_at = datetime('now')
+     WHERE status = 'QUEUED' AND job_type != 'daily_auto_video'`
+  );
   if (orphanedTestQueued.changes > 0) {
     logStructured('warn', 'orphaned_queued_renders_failed', { count: orphanedTestQueued.changes });
   }
-  // Resume any unstarted QUEUED daily_auto_video jobs persisted in SQLite
-  const recoveredQueued = recoverQueuedRenderJobs(db);
+  // Resume any unstarted QUEUED daily_auto_video jobs persisted in the active DB
+  const recoveredQueued = await recoverQueuedRenderJobs(db);
   if (recoveredQueued > 0) {
     logStructured('info', 'render_queue_recovered', { recoveredQueued });
   }
 
   // Upload queue recovery: never auto-retry posts interrupted mid-upload (remote API may already have accepted them)
-  const staleUploadsFailed = db
-    .prepare(
-      `UPDATE social_publish_queue
-       SET status = 'FAILED',
-           error_class = 'DUPLICATE_RISK',
-           locked_by = NULL,
-           locked_until = NULL,
-           error_message = 'Server restarted mid-upload — marked FAILED to prevent duplicate posting. Verify on the platform before retrying.'
-       WHERE status = 'UPLOADING'`
-    )
-    .run();
+  const staleUploadsFailed = await db.run(
+    `UPDATE social_publish_queue
+     SET status = 'FAILED',
+         error_class = 'DUPLICATE_RISK',
+         locked_by = NULL,
+         locked_until = NULL,
+         error_message = 'Server restarted mid-upload — marked FAILED to prevent duplicate posting. Verify on the platform before retrying.'
+     WHERE status = 'UPLOADING'`
+  );
   if (staleUploadsFailed.changes > 0) {
     logStructured('warn', 'social_upload_recovery', {
       requeued: 0,
@@ -170,10 +196,10 @@ async function bootstrap() {
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok', service: 'dashamarg-content-factory', runtimeLlmCalls: 0 });
   });
-  app.get('/ready', (_req, res) => {
+  app.get('/ready', async (_req, res) => {
     try {
-      db.prepare('SELECT 1').get();
-      res.json({ ready: true, database: 'connected' });
+      await getAppDb().get('SELECT 1 AS ok');
+      res.json({ ready: true, database: 'connected', engine: getActiveAppDbKind() });
     } catch (err) {
       res.status(503).json({ ready: false, error: err instanceof Error ? err.message : 'unavailable' });
     }
@@ -245,7 +271,7 @@ async function bootstrap() {
       let savedToVault = false;
       if (pending.saveToVault) {
         const ytPolicy = PLATFORM_POLICIES.youtube;
-        saveSocialAccountConfig(db, {
+        await saveSocialAccountConfig(getAppDb(), {
           platform: 'youtube',
           accountLabel: accountName,
           isEnabled: true,
@@ -273,7 +299,7 @@ async function bootstrap() {
         savedToVault,
       });
 
-      recordAuditLog(pending.userId, 'TEST_POSTING_YOUTUBE_OAUTH', 'social_test', 'youtube', {
+      await recordAuditLog(pending.userId, 'TEST_POSTING_YOUTUBE_OAUTH', 'social_test', 'youtube', {
         platform: 'youtube',
         ok: true,
         savedToVault,

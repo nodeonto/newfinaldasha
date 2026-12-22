@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import sharp, { OverlayOptions } from 'sharp';
 import { getBroadcastStageGeometry } from '../../shared/broadcastReelComposer';
 import {
@@ -510,7 +510,7 @@ function getWatermarkOverlayCoordinates(
 }
 
 export async function renderVideoJob(
-  db: Database.Database,
+  db: AppDb,
   params: {
     jobId: string;
     title: string;
@@ -560,7 +560,7 @@ export async function renderVideoJob(
   const template = resolveVideoTemplate(params.templateId || params.themeName);
   const animPreset = resolveAnimationPreset(params.animationPresetId);
   const theme = getVisualTheme(template.name);
-  const brandDefaults = getBrandWatermarkConfig(db);
+  const brandDefaults = await getBrandWatermarkConfig(db);
   const frameStyle = normalizeFrameStyle(params.frameStyle ?? template.defaultFrameStyle ?? brandDefaults.frameStyle);
   const voiceSpeed = Math.max(0.7, Math.min(1.4, params.voiceSpeed ?? 1.15));
   const voicePitch = Math.max(-20, Math.min(20, Math.round(params.voicePitch ?? 0)));
@@ -569,9 +569,7 @@ export async function renderVideoJob(
   let savedPresenterEnabled = true;
   let savedPresenterAssetId: number | null = null;
   try {
-    const vdRow = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('videoDesign') as
-      | { value: string }
-      | undefined;
+    const vdRow = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', ['videoDesign']);
     if (vdRow) {
       const parsedVd = JSON.parse(vdRow.value) as {
         presenterEnabled?: boolean;
@@ -590,9 +588,7 @@ export async function renderVideoJob(
   let mithiVoiceHi: string | null = null;
   let mithiVoiceEn: string | null = null;
   try {
-    const voiceRow = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('voice') as
-      | { value: string }
-      | undefined;
+    const voiceRow = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', ['voice']);
     if (voiceRow) {
       const parsedVoice = JSON.parse(voiceRow.value) as {
         pronunciationDictionary?: Record<string, string>;
@@ -635,22 +631,41 @@ export async function renderVideoJob(
   );
   const watermarkScale: WatermarkScale = params.watermarkScale ?? brandDefaults.watermarkScale;
 
-  const updateJob = db.prepare(`
-    UPDATE render_jobs
-    SET status = ?, progress = ?, started_at = COALESCE(started_at, datetime('now')),
-        output_path = ?, validation_report = ?, error_message = ?, completed_at = ?
-    WHERE job_id = ?
-  `);
-
-  const checkCancelled = (): boolean => {
-    const row = db.prepare('SELECT status FROM render_jobs WHERE job_id = ?').get(params.jobId) as
-      | { status: string }
-      | undefined;
-    return row?.status === 'CANCELLED';
+  const updateJob = async (
+    status: string,
+    progress: number,
+    outputPath: string | null,
+    validationReport: string | null,
+    errorMessage: string | null,
+    completedAt: string | null
+  ) => {
+    await db.run(
+      `UPDATE render_jobs
+       SET status = ?, progress = ?, started_at = COALESCE(started_at, datetime('now')),
+           output_path = ?, validation_report = ?, error_message = ?, completed_at = ?
+       WHERE job_id = ?`,
+      [status, progress, outputPath, validationReport, errorMessage, completedAt, params.jobId]
+    );
   };
 
+  let cancelledFlag = false;
+  const checkCancelledAsync = async (): Promise<boolean> => {
+    if (cancelledFlag) return true;
+    const row = await db.get<{ status: string }>('SELECT status FROM render_jobs WHERE job_id = ?', [params.jobId]);
+    if (row?.status === 'CANCELLED') {
+      cancelledFlag = true;
+    }
+    return cancelledFlag;
+  };
+  const checkCancelled = (): boolean => cancelledFlag;
+  const cancelPollTimer = setInterval(() => {
+    void checkCancelledAsync().catch(() => {
+      // ignore transient poll errors
+    });
+  }, 1500);
+
   try {
-    updateJob.run('RUNNING', 5, null, null, null, null, params.jobId);
+    await updateJob('RUNNING', 5, null, null, null, null);
 
     // 0. Automatic Layout Validation across all slides before rendering
     const layoutReports = params.slides.map((slide) =>
@@ -794,7 +809,7 @@ export async function renderVideoJob(
     const slideFiles: Array<{ path: string; duration: number }> = [];
     const totalSlides = params.slides.length;
     for (let i = 0; i < totalSlides; i++) {
-      if (checkCancelled()) throw new Error('Render job was cancelled by user.');
+      if (await checkCancelledAsync()) throw new Error('Render job was cancelled by user.');
       const slide = params.slides[i];
       const fgBuf = await renderSlideForegroundBuffer({
         width,
@@ -854,7 +869,7 @@ export async function renderVideoJob(
       slideFiles.push({ path: pngPath, duration: Math.max(1.5, slide.durationSec) });
 
       const slideProgress = 10 + Math.round(((i + 1) / totalSlides) * 25);
-      updateJob.run('RUNNING', slideProgress, null, null, null, null, params.jobId);
+      await updateJob('RUNNING', slideProgress, null, null, null, null);
     }
     presenterBuf = null;
     diyaBuf = null;
@@ -879,7 +894,7 @@ export async function renderVideoJob(
 
     let preparedLogoPath: string | null = null;
     if (watermarkEnabled) {
-      const resolvedLogo = resolveBrandLogoPath(db, params.logoAssetId);
+      const resolvedLogo = await resolveBrandLogoPath(db, params.logoAssetId);
       if (resolvedLogo && fs.existsSync(resolvedLogo.filePath)) {
         const scaleFactor = watermarkScale === 'small' ? 0.08 : watermarkScale === 'large' ? 0.145 : 0.11;
         const targetLogoW = Math.max(58, Math.round(width * scaleFactor));
@@ -904,7 +919,7 @@ export async function renderVideoJob(
     let perSlideTtsSynced = false;
 
     if (params.includeAudio) {
-      if (checkCancelled()) throw new Error('Render job was cancelled by user.');
+      if (await checkCancelledAsync()) throw new Error('Render job was cancelled by user.');
       if (!voicePath && params.voiceProvider !== 'synthetic_tanpura_bed') {
         const isAutoNeural =
           params.voiceProvider === 'mithi_v2_flash' ||
@@ -919,7 +934,7 @@ export async function renderVideoJob(
 
         try {
           for (let i = 0; i < totalSlides; i++) {
-            if (checkCancelled()) throw new Error('Render job was cancelled by user.');
+            if (await checkCancelledAsync()) throw new Error('Render job was cancelled by user.');
             const slide = params.slides[i];
             const slideText = (slide.narrationText || `${slide.headline}। ${slide.bodyText}`).trim();
             const tmpFilename = `${params.jobId}_slide_${String(i).padStart(2, '0')}.wav`;
@@ -1020,7 +1035,7 @@ export async function renderVideoJob(
         });
         bgmPath = bgmRes.filePath;
       }
-      updateJob.run('RUNNING', 58, null, null, null, null, params.jobId);
+      await updateJob('RUNNING', 58, null, null, null, null);
     }
 
     // 3. Timed phrase-by-phrase narration SRT + template-calibrated ASS captions
@@ -1160,7 +1175,7 @@ export async function renderVideoJob(
 
     ffArgs.push('-t', exactTotalDur.toFixed(3), outPath);
 
-    updateJob.run('RUNNING', 76, null, null, null, null, params.jobId);
+    await updateJob('RUNNING', 76, null, null, null, null);
     await runFfmpegForJob(params.jobId, ffArgs, checkCancelled);
 
     const hasAnyAudio = Boolean(voicePath || bgmPath);
@@ -1204,50 +1219,49 @@ export async function renderVideoJob(
       stream.on('end', () => resolve(hash.digest('hex')));
       stream.on('error', reject);
     });
-    db.prepare(
+    await db.run(
       `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(
-      'video_mp4',
-      params.title,
-      outPath,
-      fileHash,
-      JSON.stringify({
-        jobId: params.jobId,
-        format: params.format,
-        theme: template.name,
-        templateId: template.id,
-        animationPresetId: animPreset.id,
-        frameStyle,
-        voiceSpeed,
-        voicePitch,
-        voiceTone,
-        ttsFallbackUsed,
-        validation,
-      })
+       VALUES (?, ?, ?, ?, ?)`,
+      [
+        'video_mp4',
+        params.title,
+        outPath,
+        fileHash,
+        JSON.stringify({
+          jobId: params.jobId,
+          format: params.format,
+          theme: template.name,
+          templateId: template.id,
+          animationPresetId: animPreset.id,
+          frameStyle,
+          voiceSpeed,
+          voicePitch,
+          voiceTone,
+          ttsFallbackUsed,
+          validation,
+        }),
+      ]
     );
 
-    updateJob.run(
+    await updateJob(
       'COMPLETED',
       100,
       outPath,
       JSON.stringify(validation),
       null,
-      new Date().toISOString(),
-      params.jobId
+      new Date().toISOString()
     );
 
     return { outputPath: outPath, validation };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const current = db.prepare('SELECT status FROM render_jobs WHERE job_id = ?').get(params.jobId) as
-      | { status: string }
-      | undefined;
+    const current = await db.get<{ status: string }>('SELECT status FROM render_jobs WHERE job_id = ?', [params.jobId]);
     if (current?.status !== 'CANCELLED') {
-      updateJob.run('FAILED', 0, null, null, msg, new Date().toISOString(), params.jobId);
+      await updateJob('FAILED', 0, null, null, msg, new Date().toISOString());
     }
     throw err;
   } finally {
+    clearInterval(cancelPollTimer);
     try {
       fs.rmSync(workDir, { recursive: true, force: true });
     } catch {

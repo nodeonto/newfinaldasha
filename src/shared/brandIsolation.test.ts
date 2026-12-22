@@ -136,6 +136,7 @@ describe('brandIsolation pure domain logic', () => {
 describe('SQLite per-brand isolation integration', () => {
   it('isolates designs, hooks, identity, and hook history strictly by brand_group_id with zero cross-brand fallback', async () => {
     const Database = (await import('better-sqlite3')).default;
+    const { createSqliteAppDb } = await import('../server/db/app_db');
     const { initSchema } = await import('../server/db/database');
     const {
       upsertBrandGroup,
@@ -155,17 +156,18 @@ describe('SQLite per-brand isolation integration', () => {
     } = await import('../server/services/brand_studio_service');
     const { pickUniqueThreeRashiHook, selectUniquePhrase } = await import('../server/engines/uniqueness_engine');
 
-    const db = new Database(':memory:');
-    db.pragma('foreign_keys = ON');
-    initSchema(db);
+    const rawDb = new Database(':memory:');
+    rawDb.pragma('foreign_keys = ON');
+    initSchema(rawDb);
+    const db = createSqliteAppDb(rawDb);
 
     // Seed an unassigned global hook to prove strict brand isolation ignores unassigned/other-brand rows
-    db.prepare(
+    await db.run(
       `INSERT INTO phrases (phrase_key, language, category, sentiment, text, tags, cooldown_days, brand_group_id, is_active)
        VALUES ('GLOBAL_UNASSIGNED_TEST', 'hi', 'hook', 'neutral', 'Global unassigned fallback should never appear in isolated brand', '[]', 14, NULL, 1)`
-    ).run();
+    );
 
-    const brandA = upsertBrandGroup(db, {
+    const brandA = await upsertBrandGroup(db, {
       name: 'Surya Gyan',
       languageScope: 'hi',
       brandWordmark: 'SURYA GYAN',
@@ -173,7 +175,7 @@ describe('SQLite per-brand isolation integration', () => {
       websiteLabel: 'suryagyan.com',
       hashtagBase: 'SuryaGyan',
     });
-    const brandB = upsertBrandGroup(db, {
+    const brandB = await upsertBrandGroup(db, {
       name: 'Chandra Astro',
       languageScope: 'hi',
       brandWordmark: 'CHANDRA ASTRO',
@@ -183,7 +185,7 @@ describe('SQLite per-brand isolation integration', () => {
     });
 
     // Brand B starts empty -> readiness fails cleanly & autopilot skips without generating
-    const readinessBEmpty = getBrandReadinessSummary(db, brandB.id);
+    const readinessBEmpty = await getBrandReadinessSummary(db, brandB.id);
     assert.equal(readinessBEmpty.readiness.ready, false);
     assert.equal(readinessBEmpty.activeDesignCount, 0);
     assert.equal(readinessBEmpty.activeHookCountHi, 0);
@@ -196,20 +198,20 @@ describe('SQLite per-brand isolation integration', () => {
     assert.match(skippedB.skippedReason || '', /0 active designs/i);
 
     // Give Brand A Light-36 + custom opening/3-rashi hooks
-    importBrandDesignPack(db, brandA.id, 'light36');
-    const hookA1 = createBrandHook(db, brandA.id, {
+    await importBrandDesignPack(db, brandA.id, 'light36');
+    const hookA1 = await createBrandHook(db, brandA.id, {
       text: 'सूर्य ज्ञान विशेष: आज मेष, सिंह और धनु राशि के लिए शुभ योग।',
       language: 'hi',
       category: 'reel_hook_3rashi',
     });
-    const hookA2 = createBrandHook(db, brandA.id, {
+    const hookA2 = await createBrandHook(db, brandA.id, {
       text: 'सूर्य ज्ञान आज का महाउपाय और पंचांग संकेत जानिए।',
       language: 'hi',
       category: 'hook',
     });
 
     // Brand B still sees 0 hooks and 0 designs — never picks up Brand A's assets or global unassigned hooks
-    const hookBWhenEmpty = selectUniquePhrase(db, {
+    const hookBWhenEmpty = await selectUniquePhrase(db, {
       language: 'hi',
       category: 'hook',
       referenceDateStr: '2026-12-20',
@@ -220,21 +222,21 @@ describe('SQLite per-brand isolation integration', () => {
     assert.equal(hookBWhenEmpty.phrase, null);
 
     // Now give Brand B Dark designs + its own hook
-    importBrandDesignPack(db, brandB.id, 'dark36');
-    const hookB1 = createBrandHook(db, brandB.id, {
+    await importBrandDesignPack(db, brandB.id, 'dark36');
+    const hookB1 = await createBrandHook(db, brandB.id, {
       text: 'चन्द्र एस्ट्रो विशेष: आज रात मन और धन की दिशा बदल सकती है।',
       language: 'hi',
       category: 'hook',
     });
 
-    const allowedA = getAllowedTemplateIdsForBrand(db, brandA.id);
-    const allowedB = getAllowedTemplateIdsForBrand(db, brandB.id);
+    const allowedA = await getAllowedTemplateIdsForBrand(db, brandA.id);
+    const allowedB = await getAllowedTemplateIdsForBrand(db, brandB.id);
     assert.equal(allowedA.length, 36);
     assert.equal(allowedB.length, 36);
     assert.equal(allowedA.some((id) => allowedB.includes(id)), false);
 
     // Hook selection stays 100% isolated per brand
-    const pickedA = pickUniqueThreeRashiHook(db, {
+    const pickedA = await pickUniqueThreeRashiHook(db, {
       language: 'hi',
       date: '2026-12-20',
       signsLabel: 'मेष, सिंह, धनु',
@@ -249,7 +251,7 @@ describe('SQLite per-brand isolation integration', () => {
     assert.equal(pickedA.phraseId, hookA1.id);
     assert.equal(pickedA.hookText, hookA1.text);
 
-    const pickedB = selectUniquePhrase(db, {
+    const pickedB = await selectUniquePhrase(db, {
       language: 'hi',
       category: 'hook',
       referenceDateStr: '2026-12-20',
@@ -261,31 +263,32 @@ describe('SQLite per-brand isolation integration', () => {
     assert.equal(pickedB.phrase?.text, hookB1.text);
 
     // Deleting hookA2 or clearing designs on Brand A never mutates Brand B
-    deleteBrandHook(db, brandA.id, hookA2.id);
-    clearBrandDesigns(db, brandA.id);
-    addBrandDesign(db, brandA.id, { templateId: allowedA[0], displayName: 'Single A Design' });
+    await deleteBrandHook(db, brandA.id, hookA2.id);
+    await clearBrandDesigns(db, brandA.id);
+    await addBrandDesign(db, brandA.id, { templateId: allowedA[0], displayName: 'Single A Design' });
 
-    assert.equal(getAllowedTemplateIdsForBrand(db, brandB.id).length, 36);
-    assert.equal(listBrandHooks(db, brandB.id).length, 1);
+    assert.equal((await getAllowedTemplateIdsForBrand(db, brandB.id)).length, 36);
+    assert.equal((await listBrandHooks(db, brandB.id)).length, 1);
 
     // Separate brand identities
-    const idA = getBrandIdentityForGroup(db, brandA.id);
-    const idB = getBrandIdentityForGroup(db, brandB.id);
+    const idA = await getBrandIdentityForGroup(db, brandA.id);
+    const idB = await getBrandIdentityForGroup(db, brandB.id);
     assert.equal(idA.brandWordmark, 'SURYA GYAN');
     assert.equal(idA.websiteLabel, 'suryagyan.com');
     assert.equal(idB.brandWordmark, 'CHANDRA ASTRO');
     assert.equal(idB.websiteLabel, 'chandraastro.in');
 
     // Deleting Brand A purges only Brand A's assets
-    deleteBrandGroup(db, brandA.id);
-    assert.equal(listBrandHooks(db, brandB.id).length, 1);
-    assert.equal(getAllowedTemplateIdsForBrand(db, brandB.id).length, 36);
+    await deleteBrandGroup(db, brandA.id);
+    assert.equal((await listBrandHooks(db, brandB.id)).length, 1);
+    assert.equal((await getAllowedTemplateIdsForBrand(db, brandB.id)).length, 36);
 
-    db.close();
+    rawDb.close();
   });
 
   it('creates isolated Rashifal, Panchang, and Numerology brands with all 72 designs and strictly topic-matched hooks', async () => {
     const Database = (await import('better-sqlite3')).default;
+    const { createSqliteAppDb } = await import('../server/db/app_db');
     const { initSchema } = await import('../server/db/database');
     const { upsertBrandGroup } = await import('../server/services/autopilot_service');
     const {
@@ -297,21 +300,22 @@ describe('SQLite per-brand isolation integration', () => {
     const { generateDailyNumerologyAll } = await import('../server/engines/numerology_engine');
     const { assembleNumerologyScript } = await import('../server/engines/interpretation_engine');
 
-    const db = new Database(':memory:');
-    db.pragma('foreign_keys = ON');
-    initSchema(db);
+    const rawDb = new Database(':memory:');
+    rawDb.pragma('foreign_keys = ON');
+    initSchema(rawDb);
+    const db = createSqliteAppDb(rawDb);
 
     // Seed representative global starter hooks for Rashifal & Panchang
-    db.prepare(
+    await db.run(
       `INSERT INTO phrases (phrase_key, language, category, sentiment, text, tags, cooldown_days, brand_group_id, is_active)
        VALUES
          ('HOOK_HI_DASH', 'hi', 'hook', 'neutral', 'दशमार्ग वैदिक स्टूडियो में आपका स्वागत है — जानिए आज की तिथि और नक्षत्र।', '["panchang"]', 14, NULL, 1),
          ('HOOK_EN_DASH', 'en', 'hook', 'neutral', 'Welcome to Dashamarg Vedic Insights. Explore today’s Panchang Tithi and Nakshatra.', '["panchang"]', 14, NULL, 1),
          ('REEL3_HI_01', 'hi', 'reel_hook_3rashi', 'positive', '{SIGNS} — {VARA} को बड़ी सफलता!', '["reel3"]', 14, NULL, 1),
          ('REEL3_EN_01', 'en', 'reel_hook_3rashi', 'positive', '{SIGNS} — strong shift this {VARA}!', '["reel3"]', 14, NULL, 1)`
-    ).run();
+    );
 
-    const rashifalBrand = upsertBrandGroup(db, {
+    const rashifalBrand = await upsertBrandGroup(db, {
       name: 'Rashifal',
       languageScope: 'common',
       contentTypes: ['rashifal'],
@@ -319,7 +323,7 @@ describe('SQLite per-brand isolation integration', () => {
       starterDesignPreset: 'all72',
       starterHookPack: 'rashifal',
     });
-    const panchangBrand = upsertBrandGroup(db, {
+    const panchangBrand = await upsertBrandGroup(db, {
       name: 'Panchang',
       languageScope: 'common',
       contentTypes: ['panchang'],
@@ -327,7 +331,7 @@ describe('SQLite per-brand isolation integration', () => {
       starterDesignPreset: 'all72',
       starterHookPack: 'panchang',
     });
-    const numerologyBrand = upsertBrandGroup(db, {
+    const numerologyBrand = await upsertBrandGroup(db, {
       name: 'Numerology',
       languageScope: 'common',
       contentTypes: ['numerology'],
@@ -336,13 +340,13 @@ describe('SQLite per-brand isolation integration', () => {
       starterHookPack: 'numerology',
     });
 
-    assert.equal(getAllowedTemplateIdsForBrand(db, rashifalBrand.id).length, 72);
-    assert.equal(getAllowedTemplateIdsForBrand(db, panchangBrand.id).length, 72);
-    assert.equal(getAllowedTemplateIdsForBrand(db, numerologyBrand.id).length, 72);
+    assert.equal((await getAllowedTemplateIdsForBrand(db, rashifalBrand.id)).length, 72);
+    assert.equal((await getAllowedTemplateIdsForBrand(db, panchangBrand.id)).length, 72);
+    assert.equal((await getAllowedTemplateIdsForBrand(db, numerologyBrand.id)).length, 72);
 
-    const rHooks = listBrandHooks(db, rashifalBrand.id);
-    const pHooks = listBrandHooks(db, panchangBrand.id);
-    const nHooks = listBrandHooks(db, numerologyBrand.id);
+    const rHooks = await listBrandHooks(db, rashifalBrand.id);
+    const pHooks = await listBrandHooks(db, panchangBrand.id);
+    const nHooks = await listBrandHooks(db, numerologyBrand.id);
 
     assert.equal(rHooks.length, 2);
     assert.equal(rHooks.every((h) => h.category === 'reel_hook_3rashi'), true);
@@ -353,13 +357,13 @@ describe('SQLite per-brand isolation integration', () => {
     assert.equal(nHooks.filter((h) => h.language === 'hi').length, 30);
     assert.equal(nHooks.filter((h) => h.language === 'en').length, 30);
 
-    assert.equal(getBrandReadinessSummary(db, rashifalBrand.id).readiness.ready, true);
-    assert.equal(getBrandReadinessSummary(db, panchangBrand.id).readiness.ready, true);
-    assert.equal(getBrandReadinessSummary(db, numerologyBrand.id).readiness.ready, true);
+    assert.equal((await getBrandReadinessSummary(db, rashifalBrand.id)).readiness.ready, true);
+    assert.equal((await getBrandReadinessSummary(db, panchangBrand.id)).readiness.ready, true);
+    assert.equal((await getBrandReadinessSummary(db, numerologyBrand.id)).readiness.ready, true);
 
     const numData = generateDailyNumerologyAll('2026-12-20').numbers[0];
-    const numIdentity = getBrandIdentityForGroup(db, numerologyBrand.id);
-    const nScript = assembleNumerologyScript(numData, 'en', db, {
+    const numIdentity = await getBrandIdentityForGroup(db, numerologyBrand.id);
+    const nScript = await assembleNumerologyScript(numData, 'en', db, {
       brandGroupId: numerologyBrand.id,
       brandIdentity: numIdentity,
     });
@@ -368,7 +372,7 @@ describe('SQLite per-brand isolation integration', () => {
     assert.equal(nScript.ctaText.includes('numerology.com'), true);
     assert.equal(/dashamarg\.com/i.test(nScript.script), false);
 
-    db.close();
+    rawDb.close();
   });
 
   it('validates resolveBrandTestPlan and runs accurate Video, Carousel, and Image tests across isolated brands', async () => {
@@ -376,6 +380,7 @@ describe('SQLite per-brand isolation integration', () => {
     const path = await import('path');
     const fs = await import('fs');
     const Database = (await import('better-sqlite3')).default;
+    const { createSqliteAppDb } = await import('../server/db/app_db');
     const { initSchema } = await import('../server/db/database');
     const { upsertBrandGroup } = await import('../server/services/autopilot_service');
     const { getAllowedTemplateIdsForBrand } = await import('../server/services/brand_studio_service');
@@ -426,25 +431,26 @@ describe('SQLite per-brand isolation integration', () => {
       /scoped to \[rashifal\]/i
     );
 
-    const db = new Database(':memory:');
-    db.pragma('foreign_keys = ON');
-    initSchema(db);
+    const rawDb = new Database(':memory:');
+    rawDb.pragma('foreign_keys = ON');
+    initSchema(rawDb);
+    const db = createSqliteAppDb(rawDb);
 
-    db.prepare(
+    await db.run(
       `INSERT INTO locations (id, name, state, country, latitude, longitude, elevation, timezone, is_default)
        VALUES ('ludhiana-in', 'Ludhiana', 'Punjab', 'India', 30.901, 75.8573, 247, 'Asia/Kolkata', 1)`
-    ).run();
+    );
 
-    db.prepare(
+    await db.run(
       `INSERT INTO phrases (phrase_key, language, category, sentiment, text, tags, cooldown_days, brand_group_id, is_active)
        VALUES
          ('HOOK_HI_P1', 'hi', 'hook', 'neutral', 'दशमार्ग पंचांग — आज {VARA} की तिथि और शुभ मुहूर्त जानें।', '["panchang"]', 14, NULL, 1),
          ('HOOK_EN_P1', 'en', 'hook', 'neutral', 'Dashamarg Daily Panchang — check today auspicious Rahu Kaal and Tithi.', '["panchang"]', 14, NULL, 1),
          ('REEL3_HI_T1', 'hi', 'reel_hook_3rashi', 'positive', '{SIGNS} — {VARA} को {TOP_SIGN} के लिए विशेष धन और प्रगति योग!', '["reel3"]', 14, NULL, 1),
          ('REEL3_EN_T1', 'en', 'reel_hook_3rashi', 'positive', '{SIGNS} — {TOP_SIGN} leads strong momentum this {VARA} under {NAKSHATRA}!', '["reel3"]', 14, NULL, 1)`
-    ).run();
+    );
 
-    const rashifalBrand = upsertBrandGroup(db, {
+    const rashifalBrand = await upsertBrandGroup(db, {
       name: 'Rashifal',
       languageScope: 'common',
       contentTypes: ['rashifal'],
@@ -452,7 +458,7 @@ describe('SQLite per-brand isolation integration', () => {
       starterDesignPreset: 'light36',
       starterHookPack: 'rashifal',
     });
-    const panchangBrand = upsertBrandGroup(db, {
+    const panchangBrand = await upsertBrandGroup(db, {
       name: 'Panchang',
       languageScope: 'common',
       contentTypes: ['panchang'],
@@ -460,7 +466,7 @@ describe('SQLite per-brand isolation integration', () => {
       starterDesignPreset: 'dark36',
       starterHookPack: 'panchang',
     });
-    const numerologyBrand = upsertBrandGroup(db, {
+    const numerologyBrand = await upsertBrandGroup(db, {
       name: 'Numerology',
       languageScope: 'common',
       contentTypes: ['numerology'],
@@ -469,7 +475,7 @@ describe('SQLite per-brand isolation integration', () => {
       starterHookPack: 'numerology',
     });
 
-    const rashifalDesigns = getAllowedTemplateIdsForBrand(db, rashifalBrand.id);
+    const rashifalDesigns = await getAllowedTemplateIdsForBrand(db, rashifalBrand.id);
 
     // 1. Rashifal 3-Rashi Video Test
     const rVideo = await runBrandTestGeneration(db, rashifalBrand.id, {
@@ -545,7 +551,7 @@ describe('SQLite per-brand isolation integration', () => {
     assert.equal(nVideo.checks.every((c) => c.ok), true);
 
     assert.ok(os.tmpdir());
-    db.close();
+    rawDb.close();
   });
 
   it('unwraps nested { job } video polling responses and detects transient 502/503 gateway errors', async () => {
@@ -588,6 +594,7 @@ describe('SQLite per-brand isolation integration', () => {
     const path = await import('path');
     const fs = await import('fs');
     const Database = (await import('better-sqlite3')).default;
+    const { createSqliteAppDb } = await import('../server/db/app_db');
     const { initSchema } = await import('../server/db/database');
     const { upsertBrandGroup } = await import('../server/services/autopilot_service');
     const { addBrandDesign, createBrandHook } = await import('../server/services/brand_studio_service');
@@ -626,15 +633,16 @@ describe('SQLite per-brand isolation integration', () => {
     assert.equal(cReset.previousLastId, 't3');
 
     // Full DB integration test with 4 designs across video, image, and carousel
-    const db = new Database(':memory:');
-    db.pragma('foreign_keys = ON');
-    initSchema(db);
-    db.prepare(
+    const rawDb = new Database(':memory:');
+    rawDb.pragma('foreign_keys = ON');
+    initSchema(rawDb);
+    const db = createSqliteAppDb(rawDb);
+    await db.run(
       `INSERT INTO locations (id, name, state, country, latitude, longitude, elevation, timezone, is_default)
        VALUES ('ludhiana-in', 'Ludhiana', 'Punjab', 'India', 30.901, 75.8573, 247, 'Asia/Kolkata', 1)`
-    ).run();
+    );
 
-    const brand = upsertBrandGroup(db, {
+    const brand = await upsertBrandGroup(db, {
       name: 'RotateLab',
       languageScope: 'common',
       contentTypes: ['rashifal'],
@@ -642,14 +650,14 @@ describe('SQLite per-brand isolation integration', () => {
     });
     const starter4 = selectStarterDesignTemplateIds('all72').slice(0, 4);
     for (const id of starter4) {
-      addBrandDesign(db, brand.id, { templateId: id });
+      await addBrandDesign(db, brand.id, { templateId: id });
     }
-    createBrandHook(db, brand.id, {
+    await createBrandHook(db, brand.id, {
       text: '{SIGNS} — {VARA} को {TOP_SIGN} के लिए विशेष योग!',
       language: 'hi',
       category: 'reel_hook_3rashi',
     });
-    createBrandHook(db, brand.id, {
+    await createBrandHook(db, brand.id, {
       text: '{SIGNS} — strong focus for {TOP_SIGN} this {VARA}!',
       language: 'en',
       category: 'reel_hook_3rashi',
@@ -715,7 +723,7 @@ describe('SQLite per-brand isolation integration', () => {
       fs.rmSync(path.dirname(carRes.deck.filePaths[0]), { recursive: true, force: true });
     }
 
-    db.close();
+    rawDb.close();
   });
 
   it('parses render job language badges & routes HI/EN channels accurately within one Brand Set', async () => {
@@ -741,6 +749,7 @@ describe('SQLite per-brand isolation integration', () => {
     assert.equal(enMeta.manualTrigger, false);
 
     const Database = (await import('better-sqlite3')).default;
+    const { createSqliteAppDb } = await import('../server/db/app_db');
     const { initSchema } = await import('../server/db/database');
     const {
       upsertSocialProfile,
@@ -748,16 +757,17 @@ describe('SQLite per-brand isolation integration', () => {
       upsertBrandGroup,
     } = await import('../server/services/autopilot_service');
 
-    const db = new Database(':memory:');
-    initSchema(db);
-    const brand = upsertBrandGroup(db, {
+    const rawDb = new Database(':memory:');
+    initSchema(rawDb);
+    const db = createSqliteAppDb(rawDb);
+    const brand = await upsertBrandGroup(db, {
       name: 'Rashifal Bilingual',
       languageScope: 'common',
       contentTypes: ['rashifal'],
       signMode: 'triple4',
     });
 
-    const hiChan = upsertSocialProfile(db, {
+    const hiChan = await upsertSocialProfile(db, {
       platform: 'youtube',
       accountLabel: 'Rashifal Hindi YT',
       languageScope: 'hi',
@@ -770,7 +780,7 @@ describe('SQLite per-brand isolation integration', () => {
       tosComplianceAck: true,
       credentials: { clientId: 'c1', clientSecret: 's1', refreshToken: 'r1' },
     });
-    const enChan = upsertSocialProfile(db, {
+    const enChan = await upsertSocialProfile(db, {
       platform: 'youtube',
       accountLabel: 'Rashifal English YT',
       languageScope: 'en',
@@ -784,7 +794,7 @@ describe('SQLite per-brand isolation integration', () => {
       credentials: { clientId: 'c2', clientSecret: 's2', refreshToken: 'r2' },
     });
 
-    queueVideoToMatchingAccounts(db, {
+    await queueVideoToMatchingAccounts(db, {
       jobId: 'vid_hi_1',
       contentType: 'rashifal',
       signOrNumber: '3rashi_1',
@@ -798,7 +808,7 @@ describe('SQLite per-brand isolation integration', () => {
       brandGroupId: brand.id,
       accountIds: [hiChan.id, enChan.id],
     });
-    queueVideoToMatchingAccounts(db, {
+    await queueVideoToMatchingAccounts(db, {
       jobId: 'vid_en_1',
       contentType: 'rashifal',
       signOrNumber: '3rashi_1',
@@ -813,13 +823,13 @@ describe('SQLite per-brand isolation integration', () => {
       accountIds: [hiChan.id, enChan.id],
     });
 
-    const rows = db
-      .prepare(`SELECT job_id, account_id, language_scope FROM social_publish_queue ORDER BY id ASC`)
-      .all() as Array<{ job_id: string; account_id: number; language_scope: string }>;
+    const rows = await db.all<{ job_id: string; account_id: number; language_scope: string }>(
+      `SELECT job_id, account_id, language_scope FROM social_publish_queue ORDER BY id ASC`
+    );
     assert.equal(rows.length, 2);
     assert.equal(rows.find((r) => r.job_id === 'vid_hi_1')?.account_id, hiChan.id);
     assert.equal(rows.find((r) => r.job_id === 'vid_en_1')?.account_id, enChan.id);
-    db.close();
+    rawDb.close();
   });
 });
 

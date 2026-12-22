@@ -1,10 +1,10 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type Database from 'better-sqlite3';
 import sharp from 'sharp';
 import { config } from '../config';
 import { resolveConfinedPath } from '../core/security';
+import type { AppDb } from '../db/app_db';
 import { FrameStyleId } from '../engines/frame_templates';
 
 export type WatermarkPosition = 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right' | 'center_subtle';
@@ -36,10 +36,8 @@ export const DEFAULT_BRAND_CONFIG: BrandWatermarkConfig = {
   frameStyle: 'temple_toran',
 };
 
-export function getBrandWatermarkConfig(db: Database.Database): BrandWatermarkConfig {
-  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('brand') as
-    | { value: string }
-    | undefined;
+export async function getBrandWatermarkConfig(db: AppDb): Promise<BrandWatermarkConfig> {
+  const row = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', 'brand');
   if (!row) return { ...DEFAULT_BRAND_CONFIG };
   try {
     const parsed = JSON.parse(row.value) as Partial<BrandWatermarkConfig>;
@@ -56,11 +54,11 @@ export function getBrandWatermarkConfig(db: Database.Database): BrandWatermarkCo
   }
 }
 
-export function updateBrandWatermarkConfig(
-  db: Database.Database,
+export async function updateBrandWatermarkConfig(
+  db: AppDb,
   patch: Partial<BrandWatermarkConfig>
-): BrandWatermarkConfig {
-  const current = getBrandWatermarkConfig(db);
+): Promise<BrandWatermarkConfig> {
+  const current = await getBrandWatermarkConfig(db);
   const next: BrandWatermarkConfig = {
     ...current,
     ...patch,
@@ -69,10 +67,11 @@ export function updateBrandWatermarkConfig(
         ? Math.max(0.1, Math.min(1, patch.watermarkOpacity))
         : current.watermarkOpacity,
   };
-  db.prepare(
+  await db.run(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ('brand', ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).run(JSON.stringify(next));
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+    JSON.stringify(next)
+  );
   return next;
 }
 
@@ -81,7 +80,7 @@ export function updateBrandWatermarkConfig(
  * stores asset record in media_assets, and activates it as the active studio brand watermark.
  */
 export async function saveUploadedBrandLogo(
-  db: Database.Database,
+  db: AppDb,
   params: {
     tempFilePath: string;
     originalName: string;
@@ -126,26 +125,23 @@ export async function saveUploadedBrandLogo(
   const fileHash = crypto.createHash('sha256').update(normalizedBuffer).digest('hex');
   const title = (params.title || baseSafe).trim();
 
-  const info = db
-    .prepare(
-      `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-       VALUES ('brand_logo', ?, ?, ?, ?)`
-    )
-    .run(
-      title,
-      destPath,
-      fileHash,
-      JSON.stringify({
-        width: outMeta.width || meta.width,
-        height: outMeta.height || meta.height,
-        sizeBytes: normalizedBuffer.length,
-        originalName: params.originalName,
-      })
-    );
+  const info = await db.run(
+    `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
+     VALUES ('brand_logo', ?, ?, ?, ?)`,
+    title,
+    destPath,
+    fileHash,
+    JSON.stringify({
+      width: outMeta.width || meta.width,
+      height: outMeta.height || meta.height,
+      sizeBytes: normalizedBuffer.length,
+      originalName: params.originalName,
+    })
+  );
 
   const assetId = Number(info.lastInsertRowid);
   if (params.activateAsDefault !== false) {
-    updateBrandWatermarkConfig(db, { logoAssetId: assetId, watermarkEnabled: true });
+    await updateBrandWatermarkConfig(db, { logoAssetId: assetId, watermarkEnabled: true });
   }
 
   return {
@@ -159,33 +155,36 @@ export async function saveUploadedBrandLogo(
   };
 }
 
-export function listBrandLogos(db: Database.Database): Array<{
-  id: number;
-  title: string;
-  file_path: string;
-  metadata: string;
-  created_at: string;
-}> {
-  return db
-    .prepare(`SELECT id, title, file_path, metadata, created_at FROM media_assets WHERE asset_type = 'brand_logo' ORDER BY created_at DESC LIMIT 20`)
-    .all() as Array<{
+export async function listBrandLogos(db: AppDb): Promise<
+  Array<{
     id: number;
     title: string;
     file_path: string;
     metadata: string;
     created_at: string;
-  }>;
+  }>
+> {
+  return db.all<{
+    id: number;
+    title: string;
+    file_path: string;
+    metadata: string;
+    created_at: string;
+  }>(
+    `SELECT id, title, file_path, metadata, created_at FROM media_assets WHERE asset_type = 'brand_logo' ORDER BY created_at DESC LIMIT 20`
+  );
 }
 
-export function resolveBrandLogoPath(
-  db: Database.Database,
+export async function resolveBrandLogoPath(
+  db: AppDb,
   logoAssetId?: number | null
-): { filePath: string; isCustomUpload: boolean } | null {
-  const effectiveId = logoAssetId ?? getBrandWatermarkConfig(db).logoAssetId;
+): Promise<{ filePath: string; isCustomUpload: boolean } | null> {
+  const effectiveId = logoAssetId ?? (await getBrandWatermarkConfig(db)).logoAssetId;
   if (effectiveId) {
-    const row = db
-      .prepare(`SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'brand_logo'`)
-      .get(effectiveId) as { file_path: string } | undefined;
+    const row = await db.get<{ file_path: string }>(
+      `SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'brand_logo'`,
+      effectiveId
+    );
     if (row) {
       const confined = resolveConfinedPath(config.brandingDir, row.file_path);
       if (confined && fs.existsSync(confined)) {
@@ -210,7 +209,7 @@ export function resolveBrandLogoPath(
  * as a clean studio-ready RGBA PNG under asset_type 'presenter_portrait'.
  */
 export async function saveUploadedPresenterPortrait(
-  db: Database.Database,
+  db: AppDb,
   params: {
     tempFilePath: string;
     originalName: string;
@@ -255,22 +254,19 @@ export async function saveUploadedPresenterPortrait(
   const fileHash = crypto.createHash('sha256').update(normalizedBuffer).digest('hex');
   const title = (params.title || baseSafe).trim();
 
-  const info = db
-    .prepare(
-      `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-       VALUES ('presenter_portrait', ?, ?, ?, ?)`
-    )
-    .run(
-      title,
-      destPath,
-      fileHash,
-      JSON.stringify({
-        width: outMeta.width || meta.width,
-        height: outMeta.height || meta.height,
-        sizeBytes: normalizedBuffer.length,
-        originalName: params.originalName,
-      })
-    );
+  const info = await db.run(
+    `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
+     VALUES ('presenter_portrait', ?, ?, ?, ?)`,
+    title,
+    destPath,
+    fileHash,
+    JSON.stringify({
+      width: outMeta.width || meta.width,
+      height: outMeta.height || meta.height,
+      sizeBytes: normalizedBuffer.length,
+      originalName: params.originalName,
+    })
+  );
 
   return {
     id: Number(info.lastInsertRowid),
@@ -283,22 +279,22 @@ export async function saveUploadedPresenterPortrait(
   };
 }
 
-export function listPresenterPortraits(db: Database.Database): Array<{
-  id: number;
-  title: string;
-  file_path: string;
-  metadata: string;
-  created_at: string;
-}> {
-  return db
-    .prepare(
-      `SELECT id, title, file_path, metadata, created_at FROM media_assets WHERE asset_type = 'presenter_portrait' ORDER BY created_at DESC LIMIT 20`
-    )
-    .all() as Array<{
+export async function listPresenterPortraits(db: AppDb): Promise<
+  Array<{
     id: number;
     title: string;
     file_path: string;
     metadata: string;
     created_at: string;
-  }>;
+  }>
+> {
+  return db.all<{
+    id: number;
+    title: string;
+    file_path: string;
+    metadata: string;
+    created_at: string;
+  }>(
+    `SELECT id, title, file_path, metadata, created_at FROM media_assets WHERE asset_type = 'presenter_portrait' ORDER BY created_at DESC LIMIT 20`
+  );
 }

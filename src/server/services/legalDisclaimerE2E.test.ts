@@ -4,7 +4,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import Database from 'better-sqlite3';
-import { initSchema, seedInitialData } from '../db/database';
+import { createSqliteAppDb } from '../db/app_db';
+import { ensureAllBrandsAndExpansionSeeded, initSchema, seedInitialData } from '../db/database';
 import { runBrandTestGeneration } from './brand_test_service';
 import { listBrandGroups, upsertBrandGroup } from './autopilot_service';
 import { createBrandHook, importBrandDesignPack } from './brand_studio_service';
@@ -24,13 +25,15 @@ import { BrandContentTopic } from '../../shared/brandIsolation';
 test('all brand topics & media types enforce exact bottom Note and full Disclaimer end-to-end', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dashamarg-disclaimer-e2e-'));
   const dbPath = path.join(tmpDir, 'test.db');
-  const db = new Database(dbPath);
+  const rawDb = new Database(dbPath);
+  const db = createSqliteAppDb(rawDb);
 
   try {
-    initSchema(db);
-    seedInitialData(db);
+    initSchema(rawDb);
+    seedInitialData(rawDb);
+    await ensureAllBrandsAndExpansionSeeded(db);
 
-    const coreBrand = upsertBrandGroup(db, {
+    const coreBrand = await upsertBrandGroup(db, {
       name: 'Core Astrology Studio',
       languageScope: 'common',
       brandWordmark: 'DASHAMARG',
@@ -38,19 +41,19 @@ test('all brand topics & media types enforce exact bottom Note and full Disclaim
       websiteLabel: 'dashamarg.com',
       hashtagBase: 'Dashamarg',
     });
-    importBrandDesignPack(db, coreBrand.id, 'all72');
-    createBrandHook(db, coreBrand.id, {
+    await importBrandDesignPack(db, coreBrand.id, 'all72');
+    await createBrandHook(db, coreBrand.id, {
       text: 'Today cosmic alignment invites clear morning focus and mindful decisions.',
       language: 'en',
       category: 'hook',
     });
-    createBrandHook(db, coreBrand.id, {
+    await createBrandHook(db, coreBrand.id, {
       text: 'आज का पंचांग और शुभ समय आपके दिन को सही दिशा देता है।',
       language: 'hi',
       category: 'hook',
     });
 
-    const brands = listBrandGroups(db);
+    const brands = await listBrandGroups(db);
     assert.ok(brands.length >= 3, 'Expected seeded brand groups');
 
     const topicsToTest: Array<{ topic: BrandContentTopic; matcher: RegExp }> = [
@@ -137,8 +140,8 @@ test('all brand topics & media types enforce exact bottom Note and full Disclaim
     }
 
     // 4. Platform-specific caption & publishing formatting compliance
-    const loc = getLocationById(db);
-    const panchang = getOrComputeDailyAstronomy(db, '2026-12-20', loc.id);
+    const loc = await getLocationById(db);
+    const panchang = await getOrComputeDailyAstronomy(db, '2026-12-20', loc.id);
     const rashifal = generateAllTwelveRashifal(panchang)[0];
     const caps = generatePlatformCaptions({
       panchang,
@@ -171,7 +174,7 @@ test('all brand topics & media types enforce exact bottom Note and full Disclaim
       }
     }
   } finally {
-    db.close();
+    rawDb.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

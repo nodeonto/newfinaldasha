@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 import { signPublicAssetToken, signPublicMediaToken } from '../core/crypto_vault';
 import {
@@ -156,13 +156,13 @@ function normalizeCreds(raw?: TestPostingCredentialsInput): Record<string, strin
   return out;
 }
 
-function resolveEffectiveCredentials(
-  db: Database.Database,
+async function resolveEffectiveCredentials(
+  db: AppDb,
   platform: SocialPlatform,
   source: 'custom' | 'saved',
   custom?: TestPostingCredentialsInput
-): { creds: Record<string, string> | null; source: 'custom' | 'saved'; missingFields: string[] } {
-  const creds = source === 'saved' ? resolvePlatformCredentials(db, platform).creds : normalizeCreds(custom);
+): Promise<{ creds: Record<string, string> | null; source: 'custom' | 'saved'; missingFields: string[] }> {
+  const creds = source === 'saved' ? (await resolvePlatformCredentials(db, platform)).creds : normalizeCreds(custom);
   if (!creds) {
     return {
       creds: null,
@@ -200,11 +200,11 @@ function resolveSafeRenderPath(rawPath: string | null | undefined): string | nul
   return fs.existsSync(resolved) ? resolved : null;
 }
 
-function resolveCarouselSlidePaths(db: Database.Database, deckKey: string, expectedMax = 10): string[] {
+async function resolveCarouselSlidePaths(db: AppDb, deckKey: string, expectedMax = 10): Promise<string[]> {
   const paths: string[] = [];
   const baseDir = path.resolve(config.carouselsDir) + path.sep;
   for (let i = 1; i <= expectedMax; i++) {
-    const p = getCarouselSlidePath(db, deckKey, i);
+    const p = await getCarouselSlidePath(db, deckKey, i);
     if (!p) break;
     const resolved = path.resolve(p);
     if (resolved.startsWith(baseDir) && fs.existsSync(resolved)) {
@@ -237,15 +237,16 @@ async function pollIgContainerReady(creationId: string, token: string): Promise<
 }
 
 async function waitForVideoRenderJob(
-  db: Database.Database,
+  db: AppDb,
   jobId: string,
   timeoutMs = 150_000
 ): Promise<{ outputPath: string; format: string }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const row = db
-      .prepare('SELECT status, output_path, error_message, format FROM render_jobs WHERE job_id = ?')
-      .get(jobId) as { status: string; output_path: string | null; error_message: string | null; format: string } | undefined;
+    const row = await db.get<{ status: string; output_path: string | null; error_message: string | null; format: string }>(
+      'SELECT status, output_path, error_message, format FROM render_jobs WHERE job_id = ?',
+      jobId
+    );
     if (!row) {
       throw new Error(`Render job ${jobId} was not found.`);
     }
@@ -264,9 +265,9 @@ async function waitForVideoRenderJob(
   throw new Error(`Video render timed out for job ${jobId}. Try generating the preview first, then click Post.`);
 }
 
-export function getTestPostingOverview(db: Database.Database) {
-  const savedAccounts = listPublicSocialAccounts(db);
-  const brandGroups = listBrandGroups(db).map((b) => ({
+export async function getTestPostingOverview(db: AppDb) {
+  const savedAccounts = await listPublicSocialAccounts(db);
+  const brandGroups = (await listBrandGroups(db)).map((b) => ({
     id: b.id,
     name: b.name,
     groupKey: b.groupKey,
@@ -274,15 +275,13 @@ export function getTestPostingOverview(db: Database.Database) {
     contentTypes: b.contentTypes,
     isEnabled: b.isEnabled,
   }));
-  const recentRows = db
-    .prepare(
-      `SELECT id, action, resource_id, metadata, created_at
-       FROM audit_logs
-       WHERE action IN ('TEST_POSTING_VERIFY', 'TEST_POSTING_RUN')
-       ORDER BY id DESC
-       LIMIT 20`
-    )
-    .all() as Array<{ id: number; action: string; resource_id: string | null; metadata: string | null; created_at: string }>;
+  const recentRows = await db.all<{ id: number; action: string; resource_id: string | null; metadata: string | null; created_at: string }>(
+    `SELECT id, action, resource_id, metadata, created_at
+     FROM audit_logs
+     WHERE action IN ('TEST_POSTING_VERIFY', 'TEST_POSTING_RUN')
+     ORDER BY id DESC
+     LIMIT 20`
+  );
 
   const recentLogs = recentRows.map((r) => {
     let meta: Record<string, unknown> = {};
@@ -480,7 +479,7 @@ export async function discoverMetaAccounts(params: {
 }
 
 export async function verifyTestPostingCredentials(
-  db: Database.Database,
+  db: AppDb,
   params: {
     platform: SocialPlatform;
     credentialSource: 'custom' | 'saved';
@@ -489,7 +488,7 @@ export async function verifyTestPostingCredentials(
 ): Promise<TestPostingVerifyResult> {
   const started = Date.now();
   const warnings: string[] = [];
-  const resolved = resolveEffectiveCredentials(db, params.platform, params.credentialSource, params.credentials);
+  const resolved = await resolveEffectiveCredentials(db, params.platform, params.credentialSource, params.credentials);
 
   if (!resolved.creds || resolved.missingFields.length > 0) {
     return {
@@ -1050,7 +1049,7 @@ async function publishDirectWithCreds(params: {
 }
 
 export async function runTestPostingFlow(
-  db: Database.Database,
+  db: AppDb,
   input: TestPostingRunInput
 ): Promise<TestPostingRunResult> {
   const steps: TestPostingStep[] = [];
@@ -1069,7 +1068,7 @@ export async function runTestPostingFlow(
 
   // Step 1: Validate & verify credentials
   const credStart = Date.now();
-  const resolved = resolveEffectiveCredentials(db, input.platform, input.credentialSource, input.credentials);
+  const resolved = await resolveEffectiveCredentials(db, input.platform, input.credentialSource, input.credentials);
   if (!resolved.creds || resolved.missingFields.length > 0) {
     const msg = `Missing required ${input.platform} credentials: ${resolved.missingFields.join(', ')}.`;
     steps.push({ step: 'Credentials Check', status: 'error', detail: msg, durationMs: Date.now() - credStart });
@@ -1110,7 +1109,7 @@ export async function runTestPostingFlow(
 
   // Optional: Save verified custom credentials to encrypted vault
   if (input.saveToVault && input.credentialSource === 'custom' && input.credentials) {
-    saveSocialAccountConfig(db, {
+    await saveSocialAccountConfig(db, {
       platform: input.platform,
       accountLabel: verify.accountName || verify.handle || `${input.platform.toUpperCase()} Channel`,
       isEnabled: true,
@@ -1180,7 +1179,7 @@ export async function runTestPostingFlow(
         });
       } else if (input.existingMedia.deckKey) {
         const maxSlides = input.mediaType === 'image' ? 1 : Math.min(10, input.existingMedia.slideCount || 10);
-        mediaPaths = resolveCarouselSlidePaths(db, input.existingMedia.deckKey, maxSlides);
+        mediaPaths = await resolveCarouselSlidePaths(db, input.existingMedia.deckKey, maxSlides);
         if (!mediaPaths.length) throw new Error('Previously generated slides were not found on disk. Please generate again.');
         jobOrDeckKey = input.existingMedia.deckKey;
         steps.push({
@@ -1248,7 +1247,7 @@ export async function runTestPostingFlow(
         if (!generated.deck?.deckKey) throw new Error('Image/Carousel generation did not return a deck.');
         jobOrDeckKey = generated.deck.deckKey;
         resolvedFormat = carouselFormat;
-        mediaPaths = resolveCarouselSlidePaths(db, jobOrDeckKey, input.mediaType === 'image' ? 1 : 10);
+        mediaPaths = await resolveCarouselSlidePaths(db, jobOrDeckKey, input.mediaType === 'image' ? 1 : 10);
         if (!mediaPaths.length) throw new Error('Generated slide PNG files could not be verified on disk.');
         steps.push({
           step: 'Generate Content',

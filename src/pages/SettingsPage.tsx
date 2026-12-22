@@ -31,7 +31,7 @@ interface DatabaseBackendPreference {
 
 interface EffectiveDatabaseStatus {
   selectedMode: DatabaseBackendMode;
-  activeAppDb: 'sqlite';
+  activeAppDb: DatabaseBackendMode;
   activeAppDbLabel: string;
   activeQueueDb: DatabaseBackendMode;
   activeQueueDbLabel: string;
@@ -158,6 +158,17 @@ export const SettingsPage: React.FC = () => {
   const [pendingDbMode, setPendingDbMode] = useState<DatabaseBackendMode | null>(null);
   const [switchingDb, setSwitchingDb] = useState(false);
   const [testingPg, setTestingPg] = useState(false);
+  const [migratingPg, setMigratingPg] = useState(false);
+  const [confirmMigratePg, setConfirmMigratePg] = useState(false);
+  const [migrationSummary, setMigrationSummary] = useState<{
+    verified: boolean;
+    totalTables: number;
+    totalRowsMigrated: number;
+    durationMs: number;
+    sqlSha256: string;
+    mismatches: string[];
+    message: string;
+  } | null>(null);
   const [dbActionFeedback, setDbActionFeedback] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
 
   const [nodeMode, setNodeMode] = useState<'true' | 'mean'>('true');
@@ -421,8 +432,8 @@ export const SettingsPage: React.FC = () => {
         kind: 'ok',
         message:
           mode === 'postgres'
-            ? `Active database switched to PostgreSQL (VPS) for worker queue. Main app data remains on Local SQLite (WAL).`
-            : `Active database switched to Local SQLite (WAL) for both main app data and worker queue.`,
+            ? `Active database switched to PostgreSQL (VPS) for all 30 app tables and worker queues.`
+            : `Active database switched to Local SQLite (WAL) for all 30 app tables and worker queues.`,
       });
       queryClient.setQueryData<DiagnosticsReport>(['system-diagnostics'], (prev) =>
         prev
@@ -446,6 +457,41 @@ export const SettingsPage: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['system-diagnostics'] });
     } finally {
       setSwitchingDb(false);
+    }
+  };
+
+  const handleMigrateToPostgres = async () => {
+    setMigratingPg(true);
+    setConfirmMigratePg(false);
+    setDbActionFeedback(null);
+    setMigrationSummary(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        verified: boolean;
+        durationMs: number;
+        totalTables: number;
+        totalRowsMigrated: number;
+        sqlSha256: string;
+        mismatches: string[];
+        message: string;
+      }>('/system/database/migrate-to-postgres', {
+        method: 'POST',
+      });
+      setMigrationSummary(res);
+      setDbActionFeedback({
+        kind: res.verified ? 'ok' : 'error',
+        message: res.message,
+      });
+      queryClient.invalidateQueries({ queryKey: ['system-diagnostics'] });
+      queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
+    } catch (err) {
+      setDbActionFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Migration to PostgreSQL failed.',
+      });
+    } finally {
+      setMigratingPg(false);
     }
   };
 
@@ -870,16 +916,82 @@ export const SettingsPage: React.FC = () => {
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={handleTestPostgres}
-                disabled={testingPg || switchingDb}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EFE9DC] hover:bg-[#E4DAC4] disabled:opacity-60 border border-[#C6A45B]/40 text-[#1C1915] text-xs font-medium"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 text-[#9A7225] ${testingPg ? 'animate-spin' : ''}`} />
-                <span>{testingPg ? 'Testing VPS...' : 'Test PostgreSQL'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingDbMode(null);
+                    setDbActionFeedback(null);
+                    setConfirmMigratePg(true);
+                  }}
+                  disabled={
+                    migratingPg ||
+                    testingPg ||
+                    switchingDb ||
+                    !diagnosticsData?.databases.postgres.configured
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EFE9DC] hover:bg-[#E4DAC4] disabled:opacity-50 border border-[#C6A45B]/45 text-[#1C1915] text-xs font-medium"
+                >
+                  <Upload className={`h-3.5 w-3.5 text-[#9A7225] ${migratingPg ? 'animate-pulse' : ''}`} />
+                  <span>{migratingPg ? 'Migrating 30 Tables...' : 'Migrate All Data to PostgreSQL'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTestPostgres}
+                  disabled={testingPg || switchingDb || migratingPg}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EFE9DC] hover:bg-[#E4DAC4] disabled:opacity-60 border border-[#C6A45B]/40 text-[#1C1915] text-xs font-medium"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 text-[#9A7225] ${testingPg ? 'animate-spin' : ''}`} />
+                  <span>{testingPg ? 'Testing VPS...' : 'Test PostgreSQL'}</span>
+                </button>
+              </div>
             </div>
+
+            {confirmMigratePg && (
+              <div className="p-3.5 rounded-lg bg-[#FBF4E3] border border-[#C6A45B] flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="text-[#1C1915]">
+                  Copy all <strong>30 SQLite tables</strong> (brands, designs, hooks, phrase/posting history, settings &amp; remedies) into VPS PostgreSQL using non-destructive <span className="font-mono">ON CONFLICT DO NOTHING</span> and verify every table row count?
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={migratingPg}
+                    onClick={() => setConfirmMigratePg(false)}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-[#C6A45B]/45 text-[#4A4236] hover:text-[#1C1915] font-medium"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={migratingPg}
+                    onClick={handleMigrateToPostgres}
+                    className="px-3 py-1.5 rounded-lg bg-[#D99B32] hover:bg-[#C88C28] disabled:opacity-60 text-[#1C1915] font-semibold"
+                  >
+                    {migratingPg ? 'Migrating...' : 'Start Migration'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {migrationSummary && (
+              <div
+                className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                  migrationSummary.verified
+                    ? 'bg-emerald-50/80 border-emerald-200 text-emerald-900'
+                    : 'bg-amber-50 border-amber-300 text-amber-900'
+                }`}
+              >
+                <span>
+                  {migrationSummary.verified ? 'Verified' : 'Check mismatches'}:{' '}
+                  <strong>{migrationSummary.totalTables} tables</strong> ·{' '}
+                  <strong>{migrationSummary.totalRowsMigrated.toLocaleString()} rows</strong> ·{' '}
+                  {migrationSummary.durationMs}ms
+                </span>
+                <span className="font-mono text-[10px] opacity-80">
+                  SHA-256: {migrationSummary.sqlSha256.slice(0, 16)}…
+                </span>
+              </div>
+            )}
 
             {dbActionFeedback && (
               <div
@@ -988,7 +1100,7 @@ export const SettingsPage: React.FC = () => {
                             )}
                           </div>
                           <p className="text-[11px] text-[#4A4236] leading-relaxed">
-                            Runs the background worker queue (<span className="font-mono">FOR UPDATE SKIP LOCKED</span>) on your VPS PostgreSQL. Main app reads/writes stay on Local SQLite until full async refactor.
+                            Runs all 30 application tables and the background worker queue (<span className="font-mono">FOR UPDATE SKIP LOCKED</span>) directly on your VPS PostgreSQL server.
                           </p>
                           <div className="text-[11px] font-mono text-[#6E6557]">
                             {!pg.configured
@@ -1034,11 +1146,11 @@ export const SettingsPage: React.FC = () => {
                     <div className="text-[#1C1915]">
                       {pendingDbMode === 'postgres' ? (
                         <span>
-                          Switch worker queue database to <strong>PostgreSQL (VPS)</strong>? We will verify live connectivity, required tables, and the <span className="font-mono">UNIQUE</span> idempotency index before saving.
+                          Switch active database to <strong>PostgreSQL (VPS)</strong>? All 30 tables and worker queues will run on PostgreSQL after verifying connectivity and the <span className="font-mono">UNIQUE</span> idempotency index.
                         </span>
                       ) : (
                         <span>
-                          Switch worker queue database back to <strong>Local SQLite (WAL)</strong>? Both app data and background queue will use local SQLite immediately.
+                          Switch active database back to <strong>Local SQLite (WAL)</strong>? All app data and background queues will use local SQLite immediately.
                         </span>
                       )}
                     </div>
@@ -1179,10 +1291,12 @@ export const SettingsPage: React.FC = () => {
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 font-semibold text-[#1C1915]">
                         <Database className="h-3.5 w-3.5 text-[#9A7225]" />
-                        <span>SQLite (Primary App DB)</span>
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
-                          In Use
-                        </span>
+                        <span>SQLite (Local WAL)</span>
+                        {diagnosticsData.databaseBackend.effective.activeAppDb === 'sqlite' && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
+                            In Use
+                          </span>
+                        )}
                       </div>
                       {diagnosticsData.databases.sqlite.ok ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-medium">
@@ -1238,10 +1352,10 @@ export const SettingsPage: React.FC = () => {
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 font-semibold text-[#1C1915]">
                         <Database className="h-3.5 w-3.5 text-[#9A7225]" />
-                        <span>PostgreSQL (VPS / Worker DB)</span>
-                        {diagnosticsData.databaseBackend.effective.activeQueueDb === 'postgres' && (
+                        <span>PostgreSQL (VPS)</span>
+                        {diagnosticsData.databaseBackend.effective.activeAppDb === 'postgres' && (
                           <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
-                            In Use (Queue)
+                            In Use (App + Queue)
                           </span>
                         )}
                       </div>

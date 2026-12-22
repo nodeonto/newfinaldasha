@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { deterministicRank } from './shuffler_engine';
 
 export interface PhraseRecord {
@@ -67,8 +67,8 @@ export function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
  * 3. Token 3-gram similarity warning threshold
  * Never silently repeats a cooldown-blocked phrase unless explicitly requested or reports exhausted_inventory.
  */
-export function selectUniquePhrase(
-  db: Database.Database,
+export async function selectUniquePhrase(
+  db: AppDb,
   params: {
     language: 'hi' | 'en';
     category: string;
@@ -84,35 +84,35 @@ export function selectUniquePhrase(
     brandGroupId?: number | null;
     preferredTags?: string[];
   }
-): UniquenessCheckResult {
+): Promise<UniquenessCheckResult> {
   const isHookCat =
     params.category === 'hook' ||
     params.category === 'reel_hook_3rashi' ||
     params.category === 'opening_hook';
   const shouldFilterBrand = Boolean(params.brandGroupId && isHookCat);
   const shouldFilterCategory = Boolean(!shouldFilterBrand && params.brandCategoryId && isHookCat);
-  const allCategory = (
-    shouldFilterBrand
-      ? db
-          .prepare(
-            `SELECT * FROM phrases
-             WHERE is_active = 1 AND language = ? AND category = ? AND brand_group_id = ?`
-          )
-          .all(params.language, params.category, params.brandGroupId)
-      : shouldFilterCategory
-        ? db
-            .prepare(
-              `SELECT * FROM phrases
-               WHERE is_active = 1 AND language = ? AND category = ? AND brand_category_id = ?`
-            )
-            .all(params.language, params.category, params.brandCategoryId)
-        : db
-            .prepare(
-              `SELECT * FROM phrases
-               WHERE is_active = 1 AND language = ? AND category = ? AND brand_group_id IS NULL`
-            )
-            .all(params.language, params.category)
-  ) as PhraseRecord[];
+  const allCategory = shouldFilterBrand
+    ? await db.all<PhraseRecord>(
+        `SELECT * FROM phrases
+         WHERE is_active = 1 AND language = ? AND category = ? AND brand_group_id = ?`,
+        params.language,
+        params.category,
+        params.brandGroupId
+      )
+    : shouldFilterCategory
+      ? await db.all<PhraseRecord>(
+          `SELECT * FROM phrases
+           WHERE is_active = 1 AND language = ? AND category = ? AND brand_category_id = ?`,
+          params.language,
+          params.category,
+          params.brandCategoryId
+        )
+      : await db.all<PhraseRecord>(
+          `SELECT * FROM phrases
+           WHERE is_active = 1 AND language = ? AND category = ? AND brand_group_id IS NULL`,
+          params.language,
+          params.category
+        );
 
   // Filter by sentiment first if provided
   let candidates = params.sentiment
@@ -161,24 +161,21 @@ export function selectUniquePhrase(
     : [];
   const primaryPool = planetMatched.length > 0 ? planetMatched : baseForPlanet;
 
-  const isEligibleCooldown = (p: PhraseRecord): boolean => {
-    const lastUsed = (
-      params.brandGroupId
-        ? db
-            .prepare(
-              `SELECT used_at FROM phrase_history
-               WHERE phrase_id = ? AND brand_group_id = ?
-               ORDER BY used_at DESC LIMIT 1`
-            )
-            .get(p.id, params.brandGroupId)
-        : db
-            .prepare(
-              `SELECT used_at FROM phrase_history
-               WHERE phrase_id = ? AND brand_group_id IS NULL
-               ORDER BY used_at DESC LIMIT 1`
-            )
-            .get(p.id)
-    ) as { used_at: string } | undefined;
+  const isEligibleCooldown = async (p: PhraseRecord): Promise<boolean> => {
+    const lastUsed = params.brandGroupId
+      ? await db.get<{ used_at: string }>(
+          `SELECT used_at FROM phrase_history
+           WHERE phrase_id = ? AND brand_group_id = ?
+           ORDER BY used_at DESC LIMIT 1`,
+          p.id,
+          params.brandGroupId
+        )
+      : await db.get<{ used_at: string }>(
+          `SELECT used_at FROM phrase_history
+           WHERE phrase_id = ? AND brand_group_id IS NULL
+           ORDER BY used_at DESC LIMIT 1`,
+          p.id
+        );
     if (!lastUsed) return true;
     const cooldownDays = params.cooldownOverrideDays ?? p.cooldown_days;
     const refMs = new Date(`${params.referenceDateStr}T00:00:00Z`).getTime();
@@ -188,22 +185,27 @@ export function selectUniquePhrase(
   };
 
   let blockedCooldownCount = 0;
-  const checkPool = (pool: PhraseRecord[]): PhraseRecord[] => {
+  const checkPool = async (pool: PhraseRecord[]): Promise<PhraseRecord[]> => {
     const ranked = deterministicRank(pool, `${params.seedHex}_${params.category}`);
-    return ranked.filter((p) => {
+    const out: PhraseRecord[] = [];
+    for (const p of ranked) {
       const h = hashNormalizedText(p.text);
-      if (params.alreadyChosenHashes.has(h)) return false;
-      const ok = isEligibleCooldown(p);
-      if (!ok) blockedCooldownCount++;
-      return ok;
-    });
+      if (params.alreadyChosenHashes.has(h)) continue;
+      const ok = await isEligibleCooldown(p);
+      if (!ok) {
+        blockedCooldownCount++;
+        continue;
+      }
+      out.push(p);
+    }
+    return out;
   };
 
-  let eligible = checkPool(primaryPool);
+  let eligible = await checkPool(primaryPool);
   let status: UniquenessCheckResult['status'] = 'selected_fresh';
 
   if (eligible.length === 0 && (planetMatched.length > 0 || tagMatched.length > 0)) {
-    eligible = checkPool(candidates);
+    eligible = await checkPool(candidates);
     if (eligible.length > 0) status = 'selected_relaxed_planet';
   }
 
@@ -240,8 +242,8 @@ export function selectUniquePhrase(
  * Transaction-safe immediate-locked phrase claimer so concurrent workers cannot
  * claim the same cooldown-eligible phrase in parallel.
  */
-export function claimUniquePhraseAtomic(
-  db: Database.Database,
+export async function claimUniquePhraseAtomic(
+  db: AppDb,
   params: {
     language: 'hi' | 'en';
     category: string;
@@ -258,17 +260,16 @@ export function claimUniquePhraseAtomic(
     brandGroupId?: number | null;
     preferredTags?: string[];
   }
-): UniquenessCheckResult {
-  const tx = db.transaction(() => {
-    const res = selectUniquePhrase(db, {
+): Promise<UniquenessCheckResult> {
+  return db.transaction(async (tx) => {
+    const res = await selectUniquePhrase(tx, {
       ...params,
       alreadyChosenHashes: params.alreadyChosenHashes || new Set<string>(),
     });
     if (res.phrase) {
-      db.prepare(
+      await tx.run(
         `INSERT INTO phrase_history (phrase_id, phrase_hash, content_id, platform, used_at, brand_group_id)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(
+         VALUES (?, ?, ?, ?, ?, ?)`,
         res.phrase.id,
         hashNormalizedText(res.phrase.text),
         params.contentId ?? null,
@@ -279,30 +280,28 @@ export function claimUniquePhraseAtomic(
     }
     return res;
   });
-  return tx.immediate();
 }
 
-export function checkPredictionDuplicateFingerprint(
-  db: Database.Database,
+export async function checkPredictionDuplicateFingerprint(
+  db: AppDb,
   scriptText: string,
   excludeContentId?: number
-): boolean {
+): Promise<boolean> {
   const fp = hashNormalizedText(scriptText);
-  const existing = db
-    .prepare(
-      `SELECT id FROM prediction_history
-       WHERE prediction_fingerprint = ? AND (? IS NULL OR content_id != ?)
-       LIMIT 1`
-    )
-    .get(fp, excludeContentId ?? null, excludeContentId ?? null);
+  const query = excludeContentId != null
+    ? `SELECT id FROM prediction_history WHERE prediction_fingerprint = ? AND content_id != ? LIMIT 1`
+    : `SELECT id FROM prediction_history WHERE prediction_fingerprint = ? LIMIT 1`;
+  const existing = excludeContentId != null
+    ? await db.get<{ id: number }>(query, fp, excludeContentId)
+    : await db.get<{ id: number }>(query, fp);
   return Boolean(existing);
 }
 
 /**
  * Atomically records phrase usage and prediction/hook/CTA/remedy fingerprints inside a DB transaction.
  */
-export function recordUniquenessHistory(
-  db: Database.Database,
+export async function recordUniquenessHistory(
+  db: AppDb,
   params: {
     contentId: number;
     phraseIds: number[];
@@ -315,24 +314,15 @@ export function recordUniquenessHistory(
     usedAtIso?: string;
     brandGroupId?: number | null;
   }
-): void {
+): Promise<void> {
   const usedAt = params.usedAtIso || new Date().toISOString();
-  const insertPhraseHist = db.prepare(`
-    INSERT INTO phrase_history (phrase_id, phrase_hash, content_id, platform, used_at, brand_group_id)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-  const getPhraseText = db.prepare(`SELECT text FROM phrases WHERE id = ?`);
-  const insertPredHist = db.prepare(`
-    INSERT INTO prediction_history (
-      prediction_fingerprint, hook_fingerprint, cta_fingerprint, remedy_fingerprint, template_id, content_id, used_at, brand_group_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const tx = db.transaction(() => {
+  await db.transaction(async (tx) => {
     for (const pid of params.phraseIds) {
-      const row = getPhraseText.get(pid) as { text: string } | undefined;
+      const row = await tx.get<{ text: string }>(`SELECT text FROM phrases WHERE id = ?`, pid);
       if (row) {
-        insertPhraseHist.run(
+        await tx.run(
+          `INSERT INTO phrase_history (phrase_id, phrase_hash, content_id, platform, used_at, brand_group_id)
+           VALUES (?, ?, ?, ?, ?, ?)`,
           pid,
           hashNormalizedText(row.text),
           params.contentId,
@@ -342,7 +332,10 @@ export function recordUniquenessHistory(
         );
       }
     }
-    insertPredHist.run(
+    await tx.run(
+      `INSERT INTO prediction_history (
+        prediction_fingerprint, hook_fingerprint, cta_fingerprint, remedy_fingerprint, template_id, content_id, used_at, brand_group_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       hashNormalizedText(params.scriptText),
       hashNormalizedText(params.hookText),
       hashNormalizedText(params.ctaText),
@@ -353,35 +346,22 @@ export function recordUniquenessHistory(
       params.brandGroupId ?? null
     );
   });
-  tx();
 }
 
-export function getUniquenessReport(db: Database.Database) {
-  const totalPhrases = (db.prepare('SELECT COUNT(*) as c FROM phrases WHERE is_active = 1').get() as { c: number }).c;
-  const totalHistory = (db.prepare('SELECT COUNT(*) as c FROM phrase_history').get() as { c: number }).c;
+export async function getUniquenessReport(db: AppDb) {
+  const totalPhrases = ((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM phrases WHERE is_active = 1'))?.c ?? 0);
+  const totalHistory = ((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM phrase_history'))?.c ?? 0);
 
   // Check exact duplicate script hashes in daily_content
-  const duplicateScripts = db
-    .prepare(
-      `SELECT content_hash, COUNT(*) as count
-       FROM daily_content
-       GROUP BY content_hash
-       HAVING count > 1`
-    )
-    .all() as Array<{ content_hash: string; count: number }>;
+  const duplicateScripts = await db.all<{ content_hash: string; count: number }>(
+    `SELECT content_hash, COUNT(*) as count
+     FROM daily_content
+     GROUP BY content_hash
+     HAVING COUNT(*) > 1`
+  );
 
   // Cooldown status per phrase
-  const phrases = db
-    .prepare(
-      `SELECT p.id, p.phrase_key, p.language, p.category, p.sentiment, p.cooldown_days,
-              MAX(ph.used_at) as last_used_at, COUNT(ph.id) as usage_count
-       FROM phrases p
-       LEFT JOIN phrase_history ph ON ph.phrase_id = p.id
-       WHERE p.is_active = 1
-       GROUP BY p.id
-       ORDER BY usage_count DESC, p.id ASC`
-    )
-    .all() as Array<{
+  const phrases = await db.all<{
     id: number;
     phrase_key: string;
     language: string;
@@ -390,7 +370,15 @@ export function getUniquenessReport(db: Database.Database) {
     cooldown_days: number;
     last_used_at: string | null;
     usage_count: number;
-  }>;
+  }>(
+    `SELECT p.id, p.phrase_key, p.language, p.category, p.sentiment, p.cooldown_days,
+            MAX(ph.used_at) as last_used_at, COUNT(ph.id) as usage_count
+     FROM phrases p
+     LEFT JOIN phrase_history ph ON ph.phrase_id = p.id
+     WHERE p.is_active = 1
+     GROUP BY p.id
+     ORDER BY usage_count DESC, p.id ASC`
+  );
 
   const nowMs = Date.now();
   const inCooldown = phrases.filter((p) => {
@@ -399,14 +387,12 @@ export function getUniquenessReport(db: Database.Database) {
     return (nowMs - usedMs) / (1000 * 3600 * 24) < p.cooldown_days;
   });
 
-  const templateUsage = db
-    .prepare(
-      `SELECT template_id, COUNT(*) as count
-       FROM prediction_history
-       GROUP BY template_id
-       ORDER BY count DESC`
-    )
-    .all() as Array<{ template_id: string; count: number }>;
+  const templateUsage = await db.all<{ template_id: string; count: number }>(
+    `SELECT template_id, COUNT(*) as count
+     FROM prediction_history
+     GROUP BY template_id
+     ORDER BY count DESC`
+  );
 
   return {
     totalPhrases,
@@ -473,10 +459,10 @@ export function renderThreeRashiHookTemplate(templateText: string, ctx: {
  * Blocks same-day and cooldown-window duplicates using phrase_history + prediction_history.hook_fingerprint,
  * isolated per brandGroupId so brands never collide or mix pools.
  */
-export function pickUniqueThreeRashiHook(
-  db: Database.Database,
+export async function pickUniqueThreeRashiHook(
+  db: AppDb,
   params: ThreeRashiHookContext
-): {
+): Promise<{
   phraseId: number | null;
   phraseKey: string;
   hookText: string;
@@ -484,99 +470,86 @@ export function pickUniqueThreeRashiHook(
   candidates: ThreeRashiHookCandidate[];
   freshCount: number;
   totalPool: number;
-} {
-  const pool = (
-    params.brandGroupId
-      ? db
-          .prepare(
-            `SELECT * FROM phrases
-             WHERE is_active = 1 AND language = ? AND category = 'reel_hook_3rashi' AND brand_group_id = ?
-             ORDER BY id ASC`
-          )
-          .all(params.language, params.brandGroupId)
+}> {
+  const executeSelect = async (execDb: AppDb) => {
+    const pool = params.brandGroupId
+      ? await execDb.all<PhraseRecord>(
+          `SELECT * FROM phrases
+           WHERE is_active = 1 AND language = ? AND category = 'reel_hook_3rashi' AND brand_group_id = ?
+           ORDER BY id ASC`,
+          params.language,
+          params.brandGroupId
+        )
       : params.brandCategoryId
-        ? db
-            .prepare(
-              `SELECT * FROM phrases
-               WHERE is_active = 1 AND language = ? AND category = 'reel_hook_3rashi' AND brand_category_id = ?
-               ORDER BY id ASC`
-            )
-            .all(params.language, params.brandCategoryId)
-        : db
-            .prepare(
-              `SELECT * FROM phrases
-               WHERE is_active = 1 AND language = ? AND category = 'reel_hook_3rashi' AND brand_group_id IS NULL
-               ORDER BY id ASC`
-            )
-            .all(params.language)
-  ) as PhraseRecord[];
+        ? await execDb.all<PhraseRecord>(
+            `SELECT * FROM phrases
+             WHERE is_active = 1 AND language = ? AND category = 'reel_hook_3rashi' AND brand_category_id = ?
+             ORDER BY id ASC`,
+            params.language,
+            params.brandCategoryId
+          )
+        : await execDb.all<PhraseRecord>(
+            `SELECT * FROM phrases
+             WHERE is_active = 1 AND language = ? AND category = 'reel_hook_3rashi' AND brand_group_id IS NULL
+             ORDER BY id ASC`,
+            params.language
+          );
 
-  const refEndOfDayMs = new Date(`${params.date}T23:59:59Z`).getTime();
-  const recentHookFps = new Set(
-    (
-      (params.brandGroupId
-        ? db
-            .prepare(
-              `SELECT hook_fingerprint FROM prediction_history
-               WHERE brand_group_id = ?
-               ORDER BY id DESC LIMIT 500`
-            )
-            .all(params.brandGroupId)
-        : db
-            .prepare(
-              `SELECT hook_fingerprint FROM prediction_history
-               WHERE brand_group_id IS NULL
-               ORDER BY id DESC LIMIT 500`
-            )
-            .all()) as Array<{ hook_fingerprint: string }>
-    ).map((r) => r.hook_fingerprint)
-  );
+    const refEndOfDayMs = new Date(`${params.date}T23:59:59Z`).getTime();
+    const recentHookRows = params.brandGroupId
+      ? await execDb.all<{ hook_fingerprint: string }>(
+          `SELECT hook_fingerprint FROM prediction_history
+           WHERE brand_group_id = ?
+           ORDER BY id DESC LIMIT 500`,
+          params.brandGroupId
+        )
+      : await execDb.all<{ hook_fingerprint: string }>(
+          `SELECT hook_fingerprint FROM prediction_history
+           WHERE brand_group_id IS NULL
+           ORDER BY id DESC LIMIT 500`
+        );
+    const recentHookFps = new Set(recentHookRows.map((r) => r.hook_fingerprint));
 
-  const isInCooldown = (p: PhraseRecord): boolean => {
-    const lastUsed = (
-      params.brandGroupId
-        ? db
-            .prepare(
-              `SELECT used_at FROM phrase_history
-               WHERE phrase_id = ? AND brand_group_id = ?
-               ORDER BY used_at DESC LIMIT 1`
-            )
-            .get(p.id, params.brandGroupId)
-        : db
-            .prepare(
-              `SELECT used_at FROM phrase_history
-               WHERE phrase_id = ? AND brand_group_id IS NULL
-               ORDER BY used_at DESC LIMIT 1`
-            )
-            .get(p.id)
-    ) as { used_at: string } | undefined;
-    if (!lastUsed) return false;
-    const usedMs = new Date(
-      lastUsed.used_at.includes('T')
-        ? lastUsed.used_at.endsWith('Z')
-          ? lastUsed.used_at
-          : `${lastUsed.used_at}Z`
-        : `${lastUsed.used_at.replace(' ', 'T')}Z`
-    ).getTime();
-    if (Number.isNaN(usedMs)) return false;
-    const daysBetween = Math.abs(refEndOfDayMs - usedMs) / (1000 * 3600 * 24);
-    // Block if used on the same target date or within cooldown_days
-    const sameCalendarDay = lastUsed.used_at.slice(0, 10) === params.date;
-    return sameCalendarDay || daysBetween < p.cooldown_days;
-  };
+    const isInCooldown = async (p: PhraseRecord): Promise<boolean> => {
+      const lastUsed = params.brandGroupId
+        ? await execDb.get<{ used_at: string }>(
+            `SELECT used_at FROM phrase_history
+             WHERE phrase_id = ? AND brand_group_id = ?
+             ORDER BY used_at DESC LIMIT 1`,
+            p.id,
+            params.brandGroupId
+          )
+        : await execDb.get<{ used_at: string }>(
+            `SELECT used_at FROM phrase_history
+             WHERE phrase_id = ? AND brand_group_id IS NULL
+             ORDER BY used_at DESC LIMIT 1`,
+            p.id
+          );
+      if (!lastUsed) return false;
+      const usedMs = new Date(
+        lastUsed.used_at.includes('T')
+          ? lastUsed.used_at.endsWith('Z')
+            ? lastUsed.used_at
+            : `${lastUsed.used_at}Z`
+          : `${lastUsed.used_at.replace(' ', 'T')}Z`
+      ).getTime();
+      if (Number.isNaN(usedMs)) return false;
+      const daysBetween = Math.abs(refEndOfDayMs - usedMs) / (1000 * 3600 * 24);
+      const sameCalendarDay = lastUsed.used_at.slice(0, 10) === params.date;
+      return sameCalendarDay || daysBetween < p.cooldown_days;
+    };
 
-  const renderForPhrase = (p: PhraseRecord) =>
-    renderThreeRashiHookTemplate(p.text, {
-      signsLabel: params.signsLabel,
-      topSignLabel: params.topSignLabel,
-      varaLabel: params.varaLabel,
-      nakshatraLabel: params.nakshatraLabel,
-      tithiLabel: params.tithiLabel,
-      chandraRashiLabel: params.chandraRashiLabel,
-      batchNumber: Math.max(1, (params.batchIndex ?? 0) + 1),
-    });
+    const renderForPhrase = (p: PhraseRecord) =>
+      renderThreeRashiHookTemplate(p.text, {
+        signsLabel: params.signsLabel,
+        topSignLabel: params.topSignLabel,
+        varaLabel: params.varaLabel,
+        nakshatraLabel: params.nakshatraLabel,
+        tithiLabel: params.tithiLabel,
+        chandraRashiLabel: params.chandraRashiLabel,
+        batchNumber: Math.max(1, (params.batchIndex ?? 0) + 1),
+      });
 
-  const executeSelect = () => {
     const ranked = deterministicRank(pool, `${params.seedHex}_reel3_hook_${params.language}_${params.batchIndex ?? 0}`);
     const seenRenderedHashes = new Set<string>();
     const candidates: ThreeRashiHookCandidate[] = [];
@@ -589,7 +562,7 @@ export function pickUniqueThreeRashiHook(
         id: p.id,
         phraseKey: p.phrase_key,
         renderedText,
-        inCooldown: isInCooldown(p),
+        inCooldown: await isInCooldown(p),
       });
     }
 
@@ -627,21 +600,19 @@ export function pickUniqueThreeRashiHook(
     const hookFingerprint = hashNormalizedText(chosen.renderedText);
     if (params.claim) {
       const usedAtIso = `${params.date}T0${Math.min(9, 5 + (params.batchIndex ?? 0))}:00:00.000Z`;
-      db.prepare(
+      await execDb.run(
         `INSERT INTO phrase_history (phrase_id, phrase_hash, content_id, platform, used_at, brand_group_id)
-         VALUES (?, ?, ?, 'video_3rashi', ?, ?)`
-      ).run(
+         VALUES (?, ?, ?, 'video_3rashi', ?, ?)`,
         chosen.id,
         hashNormalizedText(pool.find((r) => r.id === chosen!.id)?.text || chosen.renderedText),
         params.contentId ?? null,
         usedAtIso,
         params.brandGroupId ?? null
       );
-      db.prepare(
+      await execDb.run(
         `INSERT INTO prediction_history (
            prediction_fingerprint, hook_fingerprint, cta_fingerprint, remedy_fingerprint, template_id, content_id, used_at, brand_group_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         hashNormalizedText(`${params.date}_${params.signsLabel}_${chosen.renderedText}`),
         hookFingerprint,
         hashNormalizedText(params.brandGroupId ? `brand_${params.brandGroupId}_cta` : 'dashamarg_cta'),
@@ -665,9 +636,8 @@ export function pickUniqueThreeRashiHook(
   };
 
   if (params.claim) {
-    const tx = db.transaction(() => executeSelect());
-    return tx.immediate();
+    return db.transaction((tx) => executeSelect(tx));
   }
-  return executeSelect();
+  return executeSelect(db);
 }
 

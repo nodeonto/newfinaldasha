@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type Database from 'better-sqlite3';
+import type { AppDb } from '../db/app_db';
 import { config } from '../config';
 import { generateDailyArticle } from '../engines/article_engine';
 import { generatePlatformCaptions } from '../engines/caption_engine';
@@ -19,15 +19,13 @@ import {
 } from '../engines/uniqueness_engine';
 import { DEFAULT_SCORING_WEIGHTS, ScoringWeightsConfig } from '../rules/astrology_rules';
 
-export function getLocationById(db: Database.Database, locationId?: string): GeoLocation {
-  const row = (
-    locationId
-      ? db.prepare('SELECT * FROM locations WHERE id = ?').get(locationId)
-      : db.prepare('SELECT * FROM locations WHERE is_default = 1 LIMIT 1').get()
-  ) as GeoLocation | undefined;
+export async function getLocationById(db: AppDb, locationId?: string): Promise<GeoLocation> {
+  const row = await (locationId
+    ? db.get<GeoLocation>('SELECT * FROM locations WHERE id = ?', [locationId])
+    : db.get<GeoLocation>('SELECT * FROM locations WHERE is_default = 1 LIMIT 1'));
 
   if (row) return row;
-  const fallback = db.prepare('SELECT * FROM locations LIMIT 1').get() as GeoLocation | undefined;
+  const fallback = await db.get<GeoLocation>('SELECT * FROM locations LIMIT 1');
   if (fallback) return fallback;
   return {
     id: 'ludhiana-in',
@@ -54,8 +52,8 @@ export function getTodayInTimezone(timezone: string): string {
   return `${y}-${m}-${d}`;
 }
 
-export function getAppSetting<T>(db: Database.Database, key: string, fallback: T): T {
-  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined;
+export async function getAppSetting<T>(db: AppDb, key: string, fallback: T): Promise<T> {
+  const row = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', [key]);
   if (!row) return fallback;
   try {
     return JSON.parse(row.value) as T;
@@ -64,30 +62,31 @@ export function getAppSetting<T>(db: Database.Database, key: string, fallback: T
   }
 }
 
-export function getOrComputeDailyAstronomy(
-  db: Database.Database,
+export async function getOrComputeDailyAstronomy(
+  db: AppDb,
   dateStr: string,
   locationId?: string,
   forceRecalculate = false
-): DailyPanchangResult {
-  const loc = getLocationById(db, locationId);
-  const astroSettings = getAppSetting(db, 'astronomy', {
+): Promise<DailyPanchangResult> {
+  const loc = await getLocationById(db, locationId);
+  const astroSettings = await getAppSetting(db, 'astronomy', {
     ayanamsa: 'LAHIRI',
     nodeMode: 'true' as LunarNodeMode,
   });
   const nodeMode: LunarNodeMode = astroSettings.nodeMode === 'mean' ? 'mean' : 'true';
 
   if (!forceRecalculate) {
-    const existing = db
-      .prepare('SELECT astronomy_data FROM daily_astronomy WHERE date = ? AND location_id = ? AND node_mode = ?')
-      .get(dateStr, loc.id, nodeMode) as { astronomy_data: string } | undefined;
+    const existing = await db.get<{ astronomy_data: string }>(
+      'SELECT astronomy_data FROM daily_astronomy WHERE date = ? AND location_id = ? AND node_mode = ?',
+      [dateStr, loc.id, nodeMode]
+    );
     if (existing) {
       return JSON.parse(existing.astronomy_data) as DailyPanchangResult;
     }
   }
 
   const panchang = calculateDailyPanchang(dateStr, loc, nodeMode);
-  db.prepare(
+  await db.run(
     `INSERT INTO daily_astronomy (date, location_id, calculation_backend, ephemeris_version, ayanamsa, node_mode, calculation_metadata, astronomy_data)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(date, location_id, node_mode) DO UPDATE SET
@@ -95,23 +94,24 @@ export function getOrComputeDailyAstronomy(
        ephemeris_version = excluded.ephemeris_version,
        ayanamsa = excluded.ayanamsa,
        calculation_metadata = excluded.calculation_metadata,
-       astronomy_data = excluded.astronomy_data`
-  ).run(
-    dateStr,
-    loc.id,
-    panchang.calculationBackend,
-    panchang.ephemerisVersion,
-    panchang.ayanamsa,
-    nodeMode,
-    JSON.stringify({ referenceTimestampUtc: panchang.referenceTimestampUtc, timezone: loc.timezone }),
-    JSON.stringify(panchang)
+       astronomy_data = excluded.astronomy_data`,
+    [
+      dateStr,
+      loc.id,
+      panchang.calculationBackend,
+      panchang.ephemerisVersion,
+      panchang.ayanamsa,
+      nodeMode,
+      JSON.stringify({ referenceTimestampUtc: panchang.referenceTimestampUtc, timezone: loc.timezone }),
+      JSON.stringify(panchang),
+    ]
   );
 
   return panchang;
 }
 
-function upsertContentAndHistory(
-  db: Database.Database,
+async function upsertContentAndHistory(
+  db: AppDb,
   params: {
     date: string;
     locationId: string;
@@ -133,16 +133,13 @@ function upsertContentAndHistory(
     autoApprove: boolean;
     forceOverwrite?: boolean;
   }
-): { contentId: number; skippedProtected: boolean; duplicatePrediction: boolean } {
+): Promise<{ contentId: number; skippedProtected: boolean; duplicatePrediction: boolean }> {
   const approval = params.autoApprove ? 'approved' : 'draft';
-  const existing = db
-    .prepare(
-      `SELECT id, version, approval_status FROM daily_content
-       WHERE date = ? AND location_id = ? AND content_type = ? AND zodiac_or_number = ? AND language = ?`
-    )
-    .get(params.date, params.locationId, params.contentType, params.zodiacOrNumber, params.language) as
-    | { id: number; version: number; approval_status: string }
-    | undefined;
+  const existing = await db.get<{ id: number; version: number; approval_status: string }>(
+    `SELECT id, version, approval_status FROM daily_content
+     WHERE date = ? AND location_id = ? AND content_type = ? AND zodiac_or_number = ? AND language = ?`,
+    [params.date, params.locationId, params.contentType, params.zodiacOrNumber, params.language]
+  );
 
   if (existing && (existing.approval_status === 'approved' || existing.approval_status === 'published') && !params.forceOverwrite) {
     return { contentId: existing.id, skippedProtected: true, duplicatePrediction: false };
@@ -150,43 +147,42 @@ function upsertContentAndHistory(
 
   const duplicatePrediction =
     params.contentType === 'rashifal'
-      ? checkPredictionDuplicateFingerprint(db, params.script, existing?.id)
+      ? await checkPredictionDuplicateFingerprint(db, params.script, existing?.id)
       : false;
 
   let contentId: number;
   if (existing) {
     const nextVer = existing.version + 1;
-    db.prepare(
+    await db.run(
       `UPDATE daily_content
        SET title = ?, script = ?, captions_json = ?, article_json = ?, content_hash = ?,
            ruleset_version = ?, generation_manifest = ?, version = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
-      params.title,
-      params.script,
-      params.captionsJson,
-      params.articleJson,
-      params.contentHash,
-      params.rulesetVersion,
-      JSON.stringify(params.manifest),
-      nextVer,
-      existing.id
+       WHERE id = ?`,
+      [
+        params.title,
+        params.script,
+        params.captionsJson,
+        params.articleJson,
+        params.contentHash,
+        params.rulesetVersion,
+        JSON.stringify(params.manifest),
+        nextVer,
+        existing.id,
+      ]
     );
-    db.prepare(`INSERT INTO content_versions (content_id, version, script) VALUES (?, ?, ?)`).run(
+    await db.run(`INSERT INTO content_versions (content_id, version, script) VALUES (?, ?, ?)`, [
       existing.id,
       nextVer,
-      params.script
-    );
+      params.script,
+    ]);
     contentId = existing.id;
   } else {
-    const info = db
-      .prepare(
-        `INSERT INTO daily_content (
-          date, location_id, content_type, zodiac_or_number, language, title, script,
-          captions_json, article_json, content_hash, ruleset_version, generation_manifest, approval_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    const info = await db.run(
+      `INSERT INTO daily_content (
+        date, location_id, content_type, zodiac_or_number, language, title, script,
+        captions_json, article_json, content_hash, ruleset_version, generation_manifest, approval_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         params.date,
         params.locationId,
         params.contentType,
@@ -199,17 +195,18 @@ function upsertContentAndHistory(
         params.contentHash,
         params.rulesetVersion,
         JSON.stringify(params.manifest),
-        approval
-      );
-    contentId = Number(info.lastInsertRowid);
-    db.prepare(`INSERT INTO content_versions (content_id, version, script) VALUES (?, 1, ?)`).run(
-      contentId,
-      params.script
+        approval,
+      ]
     );
+    contentId = Number(info.lastInsertRowid);
+    await db.run(`INSERT INTO content_versions (content_id, version, script) VALUES (?, 1, ?)`, [
+      contentId,
+      params.script,
+    ]);
   }
 
   if (params.phraseIds.length > 0 || params.contentType === 'rashifal') {
-    recordUniquenessHistory(db, {
+    await recordUniquenessHistory(db, {
       contentId,
       phraseIds: params.phraseIds,
       scriptText: params.script,
@@ -224,21 +221,21 @@ function upsertContentAndHistory(
   return { contentId, skippedProtected: false, duplicatePrediction };
 }
 
-export function generateFullDailySuite(
-  db: Database.Database,
+export async function generateFullDailySuite(
+  db: AppDb,
   params: { date: string; locationId?: string; languages?: Array<'hi' | 'en'>; forceOverwrite?: boolean }
-): {
+): Promise<{
   date: string;
   location: GeoLocation;
   generatedCount: number;
   skippedProtectedCount: number;
   panchang: DailyPanchangResult;
   warnings: string[];
-} {
-  const panchang = getOrComputeDailyAstronomy(db, params.date, params.locationId, true);
-  const weights = getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
-  const automation = getAppSetting(db, 'automation', { autoApprove: false });
-  const uniquenessCfg = getAppSetting(db, 'uniqueness', {
+}> {
+  const panchang = await getOrComputeDailyAstronomy(db, params.date, params.locationId, true);
+  const weights = await getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
+  const automation = await getAppSetting(db, 'automation', { autoApprove: false });
+  const uniquenessCfg = await getAppSetting(db, 'uniqueness', {
     defaultCooldownDays: 14,
     similarityWarnThreshold: 0.45,
     protectApprovedFromOverwrite: true,
@@ -255,12 +252,11 @@ export function generateFullDailySuite(
     similarityWarnThreshold: uniquenessCfg.similarityWarnThreshold,
   };
 
-  // Immediate transaction acquires SQLite write lock before phrase selection
-  // preventing two concurrent workers from claiming the same phrase.
-  const runSuiteTx = db.transaction(() => {
-    const recentRows = db
-      .prepare('SELECT script FROM daily_content ORDER BY created_at DESC LIMIT 20')
-      .all() as Array<{ script: string }>;
+  // Run inside a single transaction so concurrent workers cannot claim the same phrase.
+  await db.transaction(async (tx) => {
+    const recentRows = await tx.all<{ script: string }>(
+      'SELECT script FROM daily_content ORDER BY created_at DESC LIMIT 20'
+    );
     const recentNgrams = new Set<string>();
     for (const r of recentRows) {
       for (const g of computeNgramSet(r.script, 3)) recentNgrams.add(g);
@@ -270,14 +266,14 @@ export function generateFullDailySuite(
 
     for (const lang of languages) {
       // 1. Panchang script + captions
-      const pScript = assemblePanchangScript(db, panchang, lang, uniquenessOpts);
+      const pScript = await assemblePanchangScript(tx, panchang, lang, uniquenessOpts);
       const pCaptions = generatePlatformCaptions({
         panchang,
         language: lang,
         summaryLine: pScript.categories10.overall,
       });
       warnings.push(...pScript.inventoryWarnings);
-      const pRes = upsertContentAndHistory(db, {
+      const pRes = await upsertContentAndHistory(tx, {
         date: params.date,
         locationId: panchang.location.id,
         contentType: 'panchang',
@@ -317,7 +313,7 @@ export function generateFullDailySuite(
       // 2. 12 Rashifal scripts + captions (track used hashes across the 12 signs so phrasing stays distinct same-day)
       const dailyUsedHashes = new Set<string>();
       for (const rashi of rashifals) {
-        const rScript = assembleRashifalScript(db, panchang, rashi, lang, recentNgrams, uniquenessOpts, dailyUsedHashes);
+        const rScript = await assembleRashifalScript(tx, panchang, rashi, lang, recentNgrams, uniquenessOpts, dailyUsedHashes);
         const rCaptions = generatePlatformCaptions({
           panchang,
           rashifal: rashi,
@@ -325,7 +321,7 @@ export function generateFullDailySuite(
           summaryLine: rScript.categories10.overall_outlook,
         });
         warnings.push(...rScript.inventoryWarnings);
-        const rRes = upsertContentAndHistory(db, {
+        const rRes = await upsertContentAndHistory(tx, {
           date: params.date,
           locationId: panchang.location.id,
           contentType: 'rashifal',
@@ -374,8 +370,8 @@ export function generateFullDailySuite(
 
       // 3. Numerology 1-9 scripts
       for (const numItem of numerology.numbers) {
-        const nScript = assembleNumerologyScript(numItem, lang);
-        const nRes = upsertContentAndHistory(db, {
+        const nScript = await assembleNumerologyScript(numItem, lang);
+        const nRes = await upsertContentAndHistory(tx, {
           date: params.date,
           locationId: panchang.location.id,
           contentType: 'numerology',
@@ -411,7 +407,7 @@ export function generateFullDailySuite(
 
       // 4. Structured SEO Article
       const article = generateDailyArticle({ panchang, rashifals, numerology, language: lang });
-      const aRes = upsertContentAndHistory(db, {
+      const aRes = await upsertContentAndHistory(tx, {
         date: params.date,
         locationId: panchang.location.id,
         contentType: 'article',
@@ -446,8 +442,6 @@ export function generateFullDailySuite(
     }
   });
 
-  runSuiteTx.immediate();
-
   return {
     date: params.date,
     location: panchang.location,
@@ -458,13 +452,13 @@ export function generateFullDailySuite(
   };
 }
 
-export function regenerateSingleRashifal(
-  db: Database.Database,
+export async function regenerateSingleRashifal(
+  db: AppDb,
   params: { date: string; locationId?: string; signSlug: string; language: 'hi' | 'en'; forceOverwrite?: boolean }
 ) {
-  const panchang = getOrComputeDailyAstronomy(db, params.date, params.locationId, false);
-  const weights = getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
-  const uniquenessCfg = getAppSetting(db, 'uniqueness', {
+  const panchang = await getOrComputeDailyAstronomy(db, params.date, params.locationId, false);
+  const weights = await getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
+  const uniquenessCfg = await getAppSetting(db, 'uniqueness', {
     defaultCooldownDays: 14,
     similarityWarnThreshold: 0.45,
   });
@@ -472,8 +466,8 @@ export function regenerateSingleRashifal(
   const rashi = all.find((r) => r.slug === params.signSlug);
   if (!rashi) throw new Error(`Unknown zodiac sign: ${params.signSlug}`);
 
-  const tx = db.transaction(() => {
-    const rScript = assembleRashifalScript(db, panchang, rashi, params.language, undefined, {
+  return db.transaction(async (tx) => {
+    const rScript = await assembleRashifalScript(tx, panchang, rashi, params.language, undefined, {
       cooldownOverrideDays: uniquenessCfg.defaultCooldownDays,
       similarityWarnThreshold: uniquenessCfg.similarityWarnThreshold,
     });
@@ -483,7 +477,7 @@ export function regenerateSingleRashifal(
       language: params.language,
       summaryLine: rScript.categories10.overall_outlook,
     });
-    const res = upsertContentAndHistory(db, {
+    const res = await upsertContentAndHistory(tx, {
       date: params.date,
       locationId: panchang.location.id,
       contentType: 'rashifal',
@@ -523,11 +517,9 @@ export function regenerateSingleRashifal(
     }
     return { id: res.contentId, rashi, script: rScript, captions: rCaptions };
   });
-
-  return tx.immediate();
 }
 
-export function startAutomationScheduler(db: Database.Database): void {
+export function startAutomationScheduler(getDbFn: () => AppDb): void {
   const executedKeys = new Set<string>();
   let tickInFlight = false;
   let lastRetentionSweepMs = 0;
@@ -535,13 +527,14 @@ export function startAutomationScheduler(db: Database.Database): void {
     if (tickInFlight) return;
     tickInFlight = true;
     try {
+      const db = getDbFn();
       // Hourly automatic local media retention cleanup (only deletes when enabled in settings)
       if (Date.now() - lastRetentionSweepMs >= 60 * 60 * 1000) {
         lastRetentionSweepMs = Date.now();
         try {
           const { getMediaRetentionConfig, runMediaRetentionCleanup } = await import('./media_retention_service');
-          if (getMediaRetentionConfig(db).enabled) {
-            runMediaRetentionCleanup(db, { dryRun: false });
+          if ((await getMediaRetentionConfig(db)).enabled) {
+            await runMediaRetentionCleanup(db, { dryRun: false });
           }
         } catch {
           // keep scheduler alive if cleanup encounters a locked file
@@ -552,7 +545,7 @@ export function startAutomationScheduler(db: Database.Database): void {
         './autopilot_service'
       );
 
-      const autopilot = getAutopilotConfig(db);
+      const autopilot = await getAutopilotConfig(db);
       const { dateIst, timeIst } = getNowIstParts();
 
       // 1. Respect global Emergency Stop immediately across both new and legacy queues
@@ -573,7 +566,7 @@ export function startAutomationScheduler(db: Database.Database): void {
       }
 
       // 4. Legacy daily auto-pilot video generation (only when unified multi-account Auto-Pilot is disabled)
-      const auto = getAppSetting(db, 'automation', {
+      const auto = await getAppSetting(db, 'automation', {
         enabled: false,
         scheduleTimeLocal: '05:30',
         timezone: 'Asia/Kolkata',
@@ -594,22 +587,23 @@ export function startAutomationScheduler(db: Database.Database): void {
 
       const idempotencyKey = `${localDate}_${tz}`;
       if (localTime >= auto.scheduleTimeLocal && !executedKeys.has(idempotencyKey)) {
-        const alreadyExists = db
-          .prepare('SELECT COUNT(*) as c FROM daily_content WHERE date = ?')
-          .get(localDate) as { c: number };
+        const alreadyExists = await db.get<{ c: number }>(
+          'SELECT COUNT(*) as c FROM daily_content WHERE date = ?',
+          [localDate]
+        );
         executedKeys.add(idempotencyKey);
-        if (alreadyExists.c === 0) {
+        if ((alreadyExists?.c ?? 0) === 0) {
           if (auto.autoGenerateVideos !== false) {
             const { DEFAULT_VIDEO_DESIGN_PREFERENCES, resolveDefaultTemplateForFormat } = await import('../../shared/videoDesignSystem');
-            const voiceCfg = getAppSetting(db, 'voice', { provider: 'edge_neural_swara' });
-            const videoCfg = getAppSetting(db, 'video', { defaultFormat: 'vertical', defaultTheme: 'Vedic Broadcast Reel' });
+            const voiceCfg = await getAppSetting(db, 'voice', { provider: 'edge_neural_swara' });
+            const videoCfg = await getAppSetting(db, 'video', { defaultFormat: 'vertical', defaultTheme: 'Vedic Broadcast Reel' });
             const targetFormat = (videoCfg.defaultFormat as 'vertical' | 'landscape' | 'square') || 'vertical';
             const videoDesign = {
               ...DEFAULT_VIDEO_DESIGN_PREFERENCES,
-              ...getAppSetting<Record<string, unknown>>(db, 'videoDesign', {}),
+              ...(await getAppSetting<Record<string, unknown>>(db, 'videoDesign', {})),
             };
             const targetTemplateId = resolveDefaultTemplateForFormat(videoDesign, targetFormat);
-            startDailyVideoBatch(db, {
+            await startDailyVideoBatch(db, {
               date: localDate,
               language: 'hi',
               format: targetFormat,
@@ -628,7 +622,7 @@ export function startAutomationScheduler(db: Database.Database): void {
               autoQueueSocial: Boolean(auto.autoScheduleSocial),
             });
           } else {
-            generateFullDailySuite(db, { date: localDate });
+            await generateFullDailySuite(db, { date: localDate });
           }
         }
       }

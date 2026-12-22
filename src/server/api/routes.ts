@@ -25,7 +25,8 @@ import {
   setAuthCookies,
   verifyPassword,
 } from '../core/security';
-import { getDb } from '../db/database';
+import { getActiveAppDbKind, getAppDb, getDb } from '../db/database';
+import { isUniqueConstraintError, type AppDb } from '../db/app_db';
 import { createSqliteBackup, listBackups } from '../db/backup';
 import {
   DatabaseSwitchError,
@@ -36,6 +37,7 @@ import {
   setDatabaseBackendPreference,
 } from '../services/database_backend_service';
 import { runSystemDiagnostics } from '../services/system_diagnostics_service';
+import { runOneClickSqliteToPostgresMigration } from '../services/pg_migration_service';
 import { RASHIS } from '../engines/ephemeris_engine';
 import { buildDailyExportZip } from '../engines/export_engine';
 import {
@@ -253,13 +255,14 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.get('/ready', (_req, res) => {
+  router.get('/ready', async (_req, res) => {
     try {
-      const db = getDb();
-      db.prepare('SELECT 1').get();
+      const db = getAppDb();
+      await db.get('SELECT 1 AS ok');
       res.json({
         ready: true,
         database: 'connected',
+        engine: getActiveAppDbKind(),
         storageDir: fs.existsSync(config.storageDir) ? 'writable' : 'missing',
       });
     } catch (err) {
@@ -358,17 +361,18 @@ export function createApiRouter(): Router {
   };
 
   // Time-bounded HMAC-signed video stream endpoint solely for Meta Instagram Graph API Reels ingestion
-  router.get('/public-media/:jobId', (req, res) => {
+  router.get('/public-media/:jobId', async (req, res) => {
     const exp = Number(req.query.exp);
     const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
     if (!verifyPublicMediaToken(req.params.jobId, exp, sig)) {
       res.status(401).json({ error: 'Invalid or expired media signature.' });
       return;
     }
-    const db = getDb();
-    const job = db.prepare('SELECT output_path, status FROM render_jobs WHERE job_id = ?').get(req.params.jobId) as
-      | { output_path: string | null; status: string }
-      | undefined;
+    const db = getAppDb();
+    const job = await db.get<{ output_path: string | null; status: string }>(
+      'SELECT output_path, status FROM render_jobs WHERE job_id = ?',
+      req.params.jobId
+    );
     if (!job || job.status !== 'COMPLETED' || !job.output_path) {
       res.status(404).json({ error: 'Video asset not available.' });
       return;
@@ -382,7 +386,7 @@ export function createApiRouter(): Router {
   });
 
   // Time-bounded HMAC-signed media asset stream endpoint for authenticated in-app iframe playback
-  router.get('/public-media/asset/:id', (req, res) => {
+  router.get('/public-media/asset/:id', async (req, res) => {
     const assetId = Number(req.params.id);
     const exp = Number(req.query.exp);
     const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
@@ -390,10 +394,11 @@ export function createApiRouter(): Router {
       res.status(401).json({ error: 'Invalid or expired asset signature.' });
       return;
     }
-    const db = getDb();
-    const asset = db.prepare('SELECT file_path, asset_type FROM media_assets WHERE id = ?').get(assetId) as
-      | { file_path: string; asset_type: string }
-      | undefined;
+    const db = getAppDb();
+    const asset = await db.get<{ file_path: string; asset_type: string }>(
+      'SELECT file_path, asset_type FROM media_assets WHERE id = ?',
+      assetId
+    );
     if (!asset) {
       res.status(404).json({ error: 'Media asset not found.' });
       return;
@@ -414,7 +419,7 @@ export function createApiRouter(): Router {
   });
 
   // Time-bounded HMAC-signed PNG endpoint for Meta Instagram Graph API image & carousel ingestion
-  router.get('/public-media/carousel/:deckKey/:slideIndex', (req, res) => {
+  router.get('/public-media/carousel/:deckKey/:slideIndex', async (req, res) => {
     const slideIndex = Number(req.params.slideIndex);
     const exp = Number(req.query.exp);
     const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
@@ -423,8 +428,8 @@ export function createApiRouter(): Router {
       res.status(401).json({ error: 'Invalid or expired asset signature.' });
       return;
     }
-    const db = getDb();
-    const safePath = getCarouselSlidePath(db, req.params.deckKey, slideIndex);
+    const db = getAppDb();
+    const safePath = await getCarouselSlidePath(db, req.params.deckKey, slideIndex);
     if (!safePath) {
       res.status(404).json({ error: 'Carousel slide not found.' });
       return;
@@ -433,16 +438,16 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- AUTHENTICATION ----------------
-  router.get('/auth/bootstrap-status', (_req, res) => {
-    const db = getDb();
-    const count = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
-    res.json({ needsInitialAdmin: count === 0 });
+  router.get('/auth/bootstrap-status', async (_req, res) => {
+    const db = getAppDb();
+    const row = await db.get<{ c: number }>('SELECT COUNT(*) as c FROM users');
+    res.json({ needsInitialAdmin: Number(row?.c ?? 0) === 0 });
   });
 
   router.post('/auth/bootstrap-admin', async (req, res) => {
-    const db = getDb();
-    const count = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
-    if (count > 0) {
+    const db = getAppDb();
+    const countRow = await db.get<{ c: number }>('SELECT COUNT(*) as c FROM users');
+    if (Number(countRow?.c ?? 0) > 0) {
       res.status(403).json({ error: 'Public registration is disabled. Initial administrator already provisioned.' });
       return;
     }
@@ -457,15 +462,18 @@ export function createApiRouter(): Router {
       return;
     }
     const hash = await hashPassword(parsed.data.password);
-    const info = db
-      .prepare(`INSERT INTO users (email, full_name, password_hash, role) VALUES (?, ?, ?, 'admin')`)
-      .run(parsed.data.email.toLowerCase(), parsed.data.fullName, hash);
+    const info = await db.run(
+      `INSERT INTO users (email, full_name, password_hash, role) VALUES (?, ?, ?, 'admin')`,
+      parsed.data.email.toLowerCase(),
+      parsed.data.fullName,
+      hash
+    );
     const userId = Number(info.lastInsertRowid);
     const user = { id: userId, email: parsed.data.email.toLowerCase(), fullName: parsed.data.fullName, role: 'admin' as const };
     const accessToken = issueAccessToken(user);
-    const refresh = issueRefreshToken(userId);
+    const refresh = await issueRefreshToken(userId);
     setAuthCookies(req, res, accessToken, refresh.rawToken);
-    recordAuditLog(userId, 'ADMIN_PROVISIONED', 'user', String(userId));
+    await recordAuditLog(userId, 'ADMIN_PROVISIONED', 'user', String(userId));
     res.status(201).json({ user, accessToken });
   });
 
@@ -487,12 +495,15 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const db = getDb();
-    const row = db
-      .prepare('SELECT id, email, full_name, password_hash, role, is_active FROM users WHERE email = ?')
-      .get(email) as
-      | { id: number; email: string; full_name: string; password_hash: string; role: 'admin' | 'editor'; is_active: number }
-      | undefined;
+    const db = getAppDb();
+    const row = await db.get<{
+      id: number;
+      email: string;
+      full_name: string;
+      password_hash: string;
+      role: 'admin' | 'editor';
+      is_active: number;
+    }>('SELECT id, email, full_name, password_hash, role, is_active FROM users WHERE email = ?', email);
 
     if (!row || !row.is_active) {
       res.status(401).json({ error: 'Invalid credentials.' });
@@ -505,45 +516,42 @@ export function createApiRouter(): Router {
     }
 
     resetLoginRateLimit(rateKey);
-    db.prepare(`UPDATE users SET last_login = datetime('now') WHERE id = ?`).run(row.id);
+    await db.run(`UPDATE users SET last_login = datetime('now') WHERE id = ?`, row.id);
 
     const user = { id: row.id, email: row.email, fullName: row.full_name, role: row.role };
     const accessToken = issueAccessToken(user);
-    const refresh = issueRefreshToken(row.id);
+    const refresh = await issueRefreshToken(row.id);
     setAuthCookies(req, res, accessToken, refresh.rawToken);
-    recordAuditLog(row.id, 'LOGIN_SUCCESS', 'user', String(row.id));
+    await recordAuditLog(row.id, 'LOGIN_SUCCESS', 'user', String(row.id));
 
     res.json({ user, accessToken });
   });
 
-  router.post('/auth/refresh', csrfOriginGuard, (req, res) => {
+  router.post('/auth/refresh', csrfOriginGuard, async (req, res) => {
     const cookies = parseCookies(req);
     const raw = cookies.dashamarg_refresh || req.body?.refreshToken;
     if (typeof raw !== 'string' || !raw) {
       res.status(401).json({ error: 'Refresh session not present.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const tokenHash = hashToken(raw);
-    const row = db
-      .prepare(
-        `SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked_at, u.email, u.full_name, u.role, u.is_active
-         FROM refresh_tokens rt
-         JOIN users u ON u.id = rt.user_id
-         WHERE rt.token_hash = ?`
-      )
-      .get(tokenHash) as
-      | {
-          id: number;
-          user_id: number;
-          expires_at: string;
-          revoked_at: string | null;
-          email: string;
-          full_name: string;
-          role: 'admin' | 'editor';
-          is_active: number;
-        }
-      | undefined;
+    const row = await db.get<{
+      id: number;
+      user_id: number;
+      expires_at: string;
+      revoked_at: string | null;
+      email: string;
+      full_name: string;
+      role: 'admin' | 'editor';
+      is_active: number;
+    }>(
+      `SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked_at, u.email, u.full_name, u.role, u.is_active
+       FROM refresh_tokens rt
+       JOIN users u ON u.id = rt.user_id
+       WHERE rt.token_hash = ?`,
+      tokenHash
+    );
 
     if (!row || row.revoked_at || !row.is_active || new Date(row.expires_at).getTime() < Date.now()) {
       clearAuthCookies(req, res);
@@ -552,19 +560,19 @@ export function createApiRouter(): Router {
     }
 
     // Rotate refresh token atomically
-    revokeRefreshToken(raw);
+    await revokeRefreshToken(raw);
     const user = { id: row.user_id, email: row.email, fullName: row.full_name, role: row.role };
     const accessToken = issueAccessToken(user);
-    const nextRefresh = issueRefreshToken(row.user_id);
+    const nextRefresh = await issueRefreshToken(row.user_id);
     setAuthCookies(req, res, accessToken, nextRefresh.rawToken);
     res.json({ user, accessToken });
   });
 
-  router.post('/auth/logout', csrfOriginGuard, (req, res) => {
+  router.post('/auth/logout', csrfOriginGuard, async (req, res) => {
     const cookies = parseCookies(req);
     const raw = cookies.dashamarg_refresh || req.body?.refreshToken;
     if (typeof raw === 'string' && raw) {
-      revokeRefreshToken(raw);
+      await revokeRefreshToken(raw);
     }
     clearAuthCookies(req, res);
     res.json({ ok: true });
@@ -584,17 +592,21 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'New password must be at least 8 characters.' });
       return;
     }
-    const db = getDb();
-    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user!.id) as { password_hash: string };
+    const db = getAppDb();
+    const row = await db.get<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = ?', req.user!.id);
+    if (!row) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
     const ok = await verifyPassword(parsed.data.currentPassword, row.password_hash);
     if (!ok) {
       res.status(400).json({ error: 'Current password is incorrect.' });
       return;
     }
     const nextHash = await hashPassword(parsed.data.newPassword);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(nextHash, req.user!.id);
-    revokeAllUserRefreshTokens(req.user!.id);
-    recordAuditLog(req.user!.id, 'PASSWORD_CHANGED', 'user', String(req.user!.id));
+    await db.run('UPDATE users SET password_hash = ? WHERE id = ?', nextHash, req.user!.id);
+    await revokeAllUserRefreshTokens(req.user!.id);
+    await recordAuditLog(req.user!.id, 'PASSWORD_CHANGED', 'user', String(req.user!.id));
     res.json({ ok: true });
   });
 
@@ -603,31 +615,31 @@ export function createApiRouter(): Router {
   router.use(csrfOriginGuard);
 
   // ---------------- LOCATIONS ----------------
-  router.get('/locations', (_req, res) => {
-    const db = getDb();
-    const rows = db.prepare('SELECT * FROM locations ORDER BY is_default DESC, name ASC').all();
+  router.get('/locations', async (_req, res) => {
+    const db = getAppDb();
+    const rows = await db.all('SELECT * FROM locations ORDER BY is_default DESC, name ASC');
     res.json({ locations: rows });
   });
 
   // ---------------- DASHBOARD ----------------
-  router.get('/dashboard/overview', (req, res) => {
-    const db = getDb();
+  router.get('/dashboard/overview', async (req, res) => {
+    const db = getAppDb();
     const locId = typeof req.query.locationId === 'string' ? req.query.locationId : undefined;
-    const loc = getLocationById(db, locId);
+    const loc = await getLocationById(db, locId);
     const dateStr = typeof req.query.date === 'string' ? req.query.date : getTodayInTimezone(loc.timezone);
-    const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
+    const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
 
-    const contentStats = db
-      .prepare(
-        `SELECT content_type, approval_status, COUNT(*) as count
-         FROM daily_content WHERE date = ? AND location_id = ?
-         GROUP BY content_type, approval_status`
-      )
-      .all(dateStr, loc.id);
+    const contentStats = await db.all(
+      `SELECT content_type, approval_status, COUNT(*) as count
+       FROM daily_content WHERE date = ? AND location_id = ?
+       GROUP BY content_type, approval_status`,
+      dateStr,
+      loc.id
+    );
 
-    const jobStats = db.prepare(`SELECT status, COUNT(*) as count FROM render_jobs GROUP BY status`).all();
-    const recentJobs = db.prepare('SELECT * FROM render_jobs ORDER BY created_at DESC LIMIT 8').all();
-    const uniqueness = getUniquenessReport(db);
+    const jobStats = await db.all(`SELECT status, COUNT(*) as count FROM render_jobs GROUP BY status`);
+    const recentJobs = await db.all('SELECT * FROM render_jobs ORDER BY created_at DESC LIMIT 8');
+    const uniqueness = await getUniquenessReport(db);
 
     res.json({
       date: dateStr,
@@ -645,50 +657,55 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.get('/dashboard/statistics', (_req, res) => {
-    const db = getDb();
-    const byType = db.prepare('SELECT content_type, COUNT(*) as count FROM daily_content GROUP BY content_type').all();
-    const byDate = db
-      .prepare('SELECT date, COUNT(*) as count FROM daily_content GROUP BY date ORDER BY date DESC LIMIT 14')
-      .all();
-    const totalVideos = (
-      db.prepare(`SELECT COUNT(*) as c FROM render_jobs WHERE status = 'COMPLETED'`).get() as { c: number }
-    ).c;
-    const totalCreatives = (
-      db.prepare(`SELECT COUNT(*) as c FROM media_assets WHERE asset_type = 'creative_png'`).get() as { c: number }
-    ).c;
+  router.get('/dashboard/statistics', async (_req, res) => {
+    const db = getAppDb();
+    const byType = await db.all('SELECT content_type, COUNT(*) as count FROM daily_content GROUP BY content_type');
+    const byDate = await db.all(
+      'SELECT date, COUNT(*) as count FROM daily_content GROUP BY date ORDER BY date DESC LIMIT 14'
+    );
+    const totalVideosRow = await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM render_jobs WHERE status = 'COMPLETED'`
+    );
+    const totalCreativesRow = await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM media_assets WHERE asset_type = 'creative_png'`
+    );
 
-    res.json({ byType, byDate, totalVideos, totalCreatives });
+    res.json({
+      byType,
+      byDate,
+      totalVideos: Number(totalVideosRow?.c ?? 0),
+      totalCreatives: Number(totalCreativesRow?.c ?? 0),
+    });
   });
 
-  router.get('/dashboard/recent-jobs', (_req, res) => {
-    const db = getDb();
-    const jobs = db.prepare('SELECT * FROM render_jobs ORDER BY created_at DESC LIMIT 20').all();
+  router.get('/dashboard/recent-jobs', async (_req, res) => {
+    const db = getAppDb();
+    const jobs = await db.all('SELECT * FROM render_jobs ORDER BY created_at DESC LIMIT 20');
     res.json({ jobs });
   });
 
   // ---------------- PANCHANG ----------------
-  router.get('/panchang/daily', (req, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
+  router.get('/panchang/daily', async (req, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
     const dateStr = typeof req.query.date === 'string' ? req.query.date : getTodayInTimezone(loc.timezone);
-    const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
+    const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
     res.json({ panchang });
   });
 
-  router.get('/panchang/transitions', (req, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
+  router.get('/panchang/transitions', async (req, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
     const dateStr = typeof req.query.date === 'string' ? req.query.date : getTodayInTimezone(loc.timezone);
-    const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
+    const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
     res.json({ date: dateStr, location: loc, transitions: panchang.transitions });
   });
 
-  router.get('/panchang/planets', (req, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
+  router.get('/panchang/planets', async (req, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
     const dateStr = typeof req.query.date === 'string' ? req.query.date : getTodayInTimezone(loc.timezone);
-    const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
+    const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
     res.json({
       date: dateStr,
       location: loc,
@@ -699,50 +716,50 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/panchang/calculate', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, req.body?.locationId);
+  router.post('/panchang/calculate', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, req.body?.locationId);
     const dateStr = typeof req.body?.date === 'string' ? req.body.date : getTodayInTimezone(loc.timezone);
-    const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id, true);
-    recordAuditLog(req.user!.id, 'PANCHANG_RECALCULATED', 'astronomy', `${dateStr}_${loc.id}`);
+    const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id, true);
+    await recordAuditLog(req.user!.id, 'PANCHANG_RECALCULATED', 'astronomy', `${dateStr}_${loc.id}`);
     res.json({ panchang });
   });
 
   // ---------------- RASHIFAL ----------------
-  router.get('/rashifal/daily', (req, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
+  router.get('/rashifal/daily', async (req, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
     const dateStr = typeof req.query.date === 'string' ? req.query.date : getTodayInTimezone(loc.timezone);
-    const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
-    const weights = getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
+    const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
+    const weights = await getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
     const signs = generateAllTwelveRashifal(panchang, weights);
-    const scripts = db
-      .prepare(
-        `SELECT zodiac_or_number, language, id, title, script, approval_status
-         FROM daily_content WHERE date = ? AND location_id = ? AND content_type = 'rashifal'`
-      )
-      .all(dateStr, loc.id);
+    const scripts = await db.all(
+      `SELECT zodiac_or_number, language, id, title, script, approval_status
+       FROM daily_content WHERE date = ? AND location_id = ? AND content_type = 'rashifal'`,
+      dateStr,
+      loc.id
+    );
     res.json({ date: dateStr, location: loc, signs, scripts });
   });
 
-  router.get('/rashifal/:sign', (req, res) => {
-    const db = getDb();
+  router.get('/rashifal/:sign', async (req, res) => {
+    const db = getAppDb();
     const signMeta = RASHIS.find((r) => r.slug === req.params.sign);
     if (!signMeta) {
       res.status(404).json({ error: 'Unknown Rashifal sign.' });
       return;
     }
-    const loc = getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
+    const loc = await getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
     const dateStr = typeof req.query.date === 'string' ? req.query.date : getTodayInTimezone(loc.timezone);
-    const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
-    const weights = getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
+    const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
+    const weights = await getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
     const sign = generateDailyRashifalForSign(signMeta.index, panchang, weights);
     res.json({ date: dateStr, location: loc, sign });
   });
 
-  router.post('/rashifal/generate', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, req.body?.locationId);
+  router.post('/rashifal/generate', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, req.body?.locationId);
     const dateStr = typeof req.body?.date === 'string' ? req.body.date : getTodayInTimezone(loc.timezone);
     const signSlug = typeof req.body?.sign === 'string' ? req.body.sign : null;
     const language = req.body?.language === 'en' ? 'en' : 'hi';
@@ -750,14 +767,14 @@ export function createApiRouter(): Router {
 
     if (signSlug) {
       try {
-        const result = regenerateSingleRashifal(db, {
+        const result = await regenerateSingleRashifal(db, {
           date: dateStr,
           locationId: loc.id,
           signSlug,
           language,
           forceOverwrite,
         });
-        recordAuditLog(req.user!.id, 'RASHIFAL_SIGN_GENERATED', 'content', `${dateStr}_${signSlug}_${language}`);
+        await recordAuditLog(req.user!.id, 'RASHIFAL_SIGN_GENERATED', 'content', `${dateStr}_${signSlug}_${language}`);
         res.json(result);
       } catch (err) {
         res.status(409).json({ error: err instanceof Error ? err.message : 'Regeneration blocked.' });
@@ -765,55 +782,55 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const result = generateFullDailySuite(db, { date: dateStr, locationId: loc.id, forceOverwrite });
-    recordAuditLog(req.user!.id, 'DAILY_SUITE_GENERATED', 'content', `${dateStr}_${loc.id}`);
+    const result = await generateFullDailySuite(db, { date: dateStr, locationId: loc.id, forceOverwrite });
+    await recordAuditLog(req.user!.id, 'DAILY_SUITE_GENERATED', 'content', `${dateStr}_${loc.id}`);
     res.json(result);
   });
 
   // ---------------- NUMEROLOGY ----------------
-  router.get('/numerology/daily', (req, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
+  router.get('/numerology/daily', async (req, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
     const dateStr = typeof req.query.date === 'string' ? req.query.date : getTodayInTimezone(loc.timezone);
     const result = generateDailyNumerologyAll(dateStr);
-    const scripts = db
-      .prepare(
-        `SELECT zodiac_or_number, language, id, title, script, approval_status
-         FROM daily_content WHERE date = ? AND location_id = ? AND content_type = 'numerology'`
-      )
-      .all(dateStr, loc.id);
+    const scripts = await db.all(
+      `SELECT zodiac_or_number, language, id, title, script, approval_status
+       FROM daily_content WHERE date = ? AND location_id = ? AND content_type = 'numerology'`,
+      dateStr,
+      loc.id
+    );
     res.json({ ...result, scripts });
   });
 
-  router.get('/numerology/:number', (req, res) => {
+  router.get('/numerology/:number', async (req, res) => {
     const num = Number(req.params.number);
     if (!Number.isInteger(num) || num < 1 || num > 9) {
       res.status(400).json({ error: 'Mulank must be an integer between 1 and 9.' });
       return;
     }
-    const db = getDb();
-    const loc = getLocationById(db, undefined);
+    const db = getAppDb();
+    const loc = await getLocationById(db, undefined);
     const dateStr = typeof req.query.date === 'string' ? req.query.date : getTodayInTimezone(loc.timezone);
     const all = generateDailyNumerologyAll(dateStr);
     res.json({ date: dateStr, universalDayNumber: all.universalDayNumber, item: all.numbers[num - 1] });
   });
 
-  router.post('/numerology/generate', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, req.body?.locationId);
+  router.post('/numerology/generate', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, req.body?.locationId);
     const dateStr = typeof req.body?.date === 'string' ? req.body.date : getTodayInTimezone(loc.timezone);
-    const suite = generateFullDailySuite(db, {
+    const suite = await generateFullDailySuite(db, {
       date: dateStr,
       locationId: loc.id,
       forceOverwrite: Boolean(req.body?.forceOverwrite),
     });
-    recordAuditLog(req.user!.id, 'NUMEROLOGY_GENERATED', 'content', dateStr);
+    await recordAuditLog(req.user!.id, 'NUMEROLOGY_GENERATED', 'content', dateStr);
     res.json({ ok: true, date: dateStr, generatedCount: suite.generatedCount, skippedProtectedCount: suite.skippedProtectedCount });
   });
 
   // ---------------- CONTENT & SCRIPTS ----------------
-  router.get('/content', (req, res) => {
-    const db = getDb();
+  router.get('/content', async (req, res) => {
+    const db = getAppDb();
     const conditions: string[] = [];
     const params: unknown[] = [];
 
@@ -835,15 +852,16 @@ export function createApiRouter(): Router {
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const items = db
-      .prepare(`SELECT * FROM daily_content ${where} ORDER BY date DESC, content_type ASC, zodiac_or_number ASC LIMIT 120`)
-      .all(...params);
+    const items = await db.all(
+      `SELECT * FROM daily_content ${where} ORDER BY date DESC, content_type ASC, zodiac_or_number ASC LIMIT 120`,
+      ...params
+    );
     res.json({ items });
   });
 
-  router.get('/content/:id', (req, res) => {
-    const db = getDb();
-    const item = db.prepare('SELECT * FROM daily_content WHERE id = ?').get(Number(req.params.id));
+  router.get('/content/:id', async (req, res) => {
+    const db = getAppDb();
+    const item = await db.get('SELECT * FROM daily_content WHERE id = ?', Number(req.params.id));
     if (!item) {
       res.status(404).json({ error: 'Content record not found.' });
       return;
@@ -851,27 +869,32 @@ export function createApiRouter(): Router {
     res.json({ item });
   });
 
-  router.post('/content/generate', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, req.body?.locationId);
+  router.post('/content/generate', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, req.body?.locationId);
     const dateStr = typeof req.body?.date === 'string' ? req.body.date : getTodayInTimezone(loc.timezone);
-    const result = generateFullDailySuite(db, {
+    const result = await generateFullDailySuite(db, {
       date: dateStr,
       locationId: loc.id,
       forceOverwrite: Boolean(req.body?.forceOverwrite),
     });
-    recordAuditLog(req.user!.id, 'GENERATE_ALL_DAILY', 'content', `${dateStr}_${loc.id}`, {
+    await recordAuditLog(req.user!.id, 'GENERATE_ALL_DAILY', 'content', `${dateStr}_${loc.id}`, {
       generatedCount: result.generatedCount,
       skippedProtectedCount: result.skippedProtectedCount,
     });
     res.json(result);
   });
 
-  router.post('/content/:id/regenerate', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const existing = db.prepare('SELECT * FROM daily_content WHERE id = ?').get(Number(req.params.id)) as
-      | { date: string; location_id: string; content_type: string; zodiac_or_number: string; language: 'hi' | 'en'; approval_status: string }
-      | undefined;
+  router.post('/content/:id/regenerate', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
+    const existing = await db.get<{
+      date: string;
+      location_id: string;
+      content_type: string;
+      zodiac_or_number: string;
+      language: 'hi' | 'en';
+      approval_status: string;
+    }>('SELECT * FROM daily_content WHERE id = ?', Number(req.params.id));
     if (!existing) {
       res.status(404).json({ error: 'Content record not found.' });
       return;
@@ -884,7 +907,7 @@ export function createApiRouter(): Router {
       return;
     }
     if (existing.content_type === 'rashifal') {
-      const out = regenerateSingleRashifal(db, {
+      const out = await regenerateSingleRashifal(db, {
         date: existing.date,
         locationId: existing.location_id,
         signSlug: existing.zodiac_or_number,
@@ -894,7 +917,7 @@ export function createApiRouter(): Router {
       res.json({ ok: true, id: out.id });
       return;
     }
-    const suite = generateFullDailySuite(db, {
+    const suite = await generateFullDailySuite(db, {
       date: existing.date,
       locationId: existing.location_id,
       languages: [existing.language],
@@ -903,7 +926,7 @@ export function createApiRouter(): Router {
     res.json({ ok: true, generatedCount: suite.generatedCount });
   });
 
-  router.patch('/content/:id', (req: AuthedRequest, res) => {
+  router.patch('/content/:id', async (req: AuthedRequest, res) => {
     const schema = z.object({
       title: z.string().min(1).optional(),
       script: z.string().min(1).optional(),
@@ -914,11 +937,15 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid update payload.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const id = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM daily_content WHERE id = ?').get(id) as
-      | { id: number; version: number; script: string; title: string; approval_status: string }
-      | undefined;
+    const existing = await db.get<{
+      id: number;
+      version: number;
+      script: string;
+      title: string;
+      approval_status: string;
+    }>('SELECT * FROM daily_content WHERE id = ?', id);
     if (!existing) {
       res.status(404).json({ error: 'Content record not found.' });
       return;
@@ -929,45 +956,51 @@ export function createApiRouter(): Router {
     const nextVer = parsed.data.script ? existing.version + 1 : existing.version;
     const nextHash = hashNormalizedText(nextScript);
 
-    db.prepare(
+    await db.run(
       `UPDATE daily_content
        SET title = ?, script = ?, content_hash = ?, approval_status = ?, version = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(nextTitle, nextScript, nextHash, nextStatus, nextVer, id);
+       WHERE id = ?`,
+      nextTitle,
+      nextScript,
+      nextHash,
+      nextStatus,
+      nextVer,
+      id
+    );
 
     if (parsed.data.script) {
-      db.prepare(`INSERT INTO content_versions (content_id, version, script, edited_by) VALUES (?, ?, ?, ?)`).run(
+      await db.run(
+        `INSERT INTO content_versions (content_id, version, script, edited_by) VALUES (?, ?, ?, ?)`,
         id,
         nextVer,
         nextScript,
         req.user!.id
       );
     }
-    recordAuditLog(req.user!.id, 'CONTENT_UPDATED', 'daily_content', String(id));
-    const updated = db.prepare('SELECT * FROM daily_content WHERE id = ?').get(id);
+    await recordAuditLog(req.user!.id, 'CONTENT_UPDATED', 'daily_content', String(id));
+    const updated = await db.get('SELECT * FROM daily_content WHERE id = ?', id);
     res.json({ item: updated });
   });
 
-  router.post('/content/:id/approve', (req: AuthedRequest, res) => {
-    const db = getDb();
+  router.post('/content/:id/approve', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
     const id = Number(req.params.id);
     const status = req.body?.status === 'published' ? 'published' : 'approved';
-    db.prepare(`UPDATE daily_content SET approval_status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, id);
-    recordAuditLog(req.user!.id, 'CONTENT_APPROVED', 'daily_content', String(id), { status });
+    await db.run(`UPDATE daily_content SET approval_status = ?, updated_at = datetime('now') WHERE id = ?`, status, id);
+    await recordAuditLog(req.user!.id, 'CONTENT_APPROVED', 'daily_content', String(id), { status });
     res.json({ ok: true, approval_status: status });
   });
 
-  router.get('/content/:id/history', (req, res) => {
-    const db = getDb();
-    const versions = db
-      .prepare(
-        `SELECT cv.*, u.email as editor_email
-         FROM content_versions cv
-         LEFT JOIN users u ON u.id = cv.edited_by
-         WHERE cv.content_id = ?
-         ORDER BY cv.version DESC`
-      )
-      .all(Number(req.params.id));
+  router.get('/content/:id/history', async (req, res) => {
+    const db = getAppDb();
+    const versions = await db.all(
+      `SELECT cv.*, u.email as editor_email
+       FROM content_versions cv
+       LEFT JOIN users u ON u.id = cv.edited_by
+       WHERE cv.content_id = ?
+       ORDER BY cv.version DESC`,
+      Number(req.params.id)
+    );
     res.json({ versions });
   });
 
@@ -975,8 +1008,8 @@ export function createApiRouter(): Router {
   const TEMPLATE_IDS = Object.keys(VIDEO_TEMPLATES) as [VideoTemplateId, ...VideoTemplateId[]];
   const ANIMATION_IDS = Object.keys(ANIMATION_PRESETS) as [AnimationPresetId, ...AnimationPresetId[]];
 
-  function getResolvedDesignPreferences(db: ReturnType<typeof getDb>): VideoDesignPreferences {
-    const stored = getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', DEFAULT_VIDEO_DESIGN_PREFERENCES);
+  async function getResolvedDesignPreferences(db: AppDb): Promise<VideoDesignPreferences> {
+    const stored = await getAppSetting<Partial<VideoDesignPreferences>>(db, 'videoDesign', DEFAULT_VIDEO_DESIGN_PREFERENCES);
     return {
       defaultTemplateId: resolveVideoTemplate(stored.defaultTemplateId || DEFAULT_VIDEO_DESIGN_PREFERENCES.defaultTemplateId).id,
       defaultVerticalTemplateId: resolveVideoTemplate(
@@ -1016,17 +1049,17 @@ export function createApiRouter(): Router {
     };
   }
 
-  router.get('/video-design/catalog', (_req, res) => {
-    const db = getDb();
+  router.get('/video-design/catalog', async (_req, res) => {
+    const db = getAppDb();
     res.json({
       templates: TEMPLATE_LIST,
       animations: ANIMATION_LIST,
-      preferences: getResolvedDesignPreferences(db),
+      preferences: await getResolvedDesignPreferences(db),
       defaults: DEFAULT_VIDEO_DESIGN_PREFERENCES,
     });
   });
 
-  router.patch('/video-design/settings', (req: AuthedRequest, res) => {
+  router.patch('/video-design/settings', async (req: AuthedRequest, res) => {
     const schema = z.object({
       defaultTemplateId: z.enum(TEMPLATE_IDS).optional(),
       defaultVerticalTemplateId: z.enum(TEMPLATE_IDS).optional(),
@@ -1045,17 +1078,18 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid video design selection.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     if (typeof parsed.data.presenterAssetId === 'number') {
-      const exists = db
-        .prepare(`SELECT id FROM media_assets WHERE id = ? AND asset_type = 'presenter_portrait'`)
-        .get(parsed.data.presenterAssetId);
+      const exists = await db.get(
+        `SELECT id FROM media_assets WHERE id = ? AND asset_type = 'presenter_portrait'`,
+        parsed.data.presenterAssetId
+      );
       if (!exists) {
         res.status(404).json({ error: 'Selected presenter portrait asset was not found.' });
         return;
       }
     }
-    const prev = getResolvedDesignPreferences(db);
+    const prev = await getResolvedDesignPreferences(db);
     const next: VideoDesignPreferences = {
       defaultTemplateId: parsed.data.defaultTemplateId ?? prev.defaultTemplateId,
       defaultVerticalTemplateId: parsed.data.defaultVerticalTemplateId ?? prev.defaultVerticalTemplateId,
@@ -1070,19 +1104,19 @@ export function createApiRouter(): Router {
       ctaSubscribeSub: parsed.data.ctaSubscribeSub?.trim() || prev.ctaSubscribeSub,
       showSubscribeCta: parsed.data.showSubscribeCta ?? prev.showSubscribeCta,
     };
-    db.prepare(
+    await db.run(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ('videoDesign', ?, datetime('now'))
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    ).run(JSON.stringify(next));
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+      JSON.stringify(next)
+    );
 
     // Keep video theme/animation metadata mirrored when defaults change
     if (parsed.data.defaultTemplateId || parsed.data.defaultAnimationId) {
-      const existingVideo = getAppSetting<Record<string, unknown>>(db, 'video', {});
+      const existingVideo = await getAppSetting<Record<string, unknown>>(db, 'video', {});
       const tpl = resolveVideoTemplate(next.defaultTemplateId);
-      db.prepare(
+      await db.run(
         `INSERT INTO app_settings (key, value, updated_at) VALUES ('video', ?, datetime('now'))
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-      ).run(
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
         JSON.stringify({
           ...existingVideo,
           defaultTheme: tpl.name,
@@ -1091,22 +1125,22 @@ export function createApiRouter(): Router {
       );
     }
 
-    recordAuditLog(req.user!.id, 'VIDEO_DESIGN_UPDATED', 'app_setting', 'videoDesign', { ...next });
+    await recordAuditLog(req.user!.id, 'VIDEO_DESIGN_UPDATED', 'app_setting', 'videoDesign', { ...next });
     res.json({ preferences: next });
   });
 
-  router.post('/video-design/reset', (req: AuthedRequest, res) => {
-    const db = getDb();
-    db.prepare(
+  router.post('/video-design/reset', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
+    await db.run(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ('videoDesign', ?, datetime('now'))
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    ).run(JSON.stringify(DEFAULT_VIDEO_DESIGN_PREFERENCES));
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+      JSON.stringify(DEFAULT_VIDEO_DESIGN_PREFERENCES)
+    );
 
-    const existingVideo = getAppSetting<Record<string, unknown>>(db, 'video', {});
-    db.prepare(
+    const existingVideo = await getAppSetting<Record<string, unknown>>(db, 'video', {});
+    await db.run(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ('video', ?, datetime('now'))
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    ).run(
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
       JSON.stringify({
         ...existingVideo,
         defaultTheme: 'Vedic Broadcast Reel',
@@ -1114,23 +1148,23 @@ export function createApiRouter(): Router {
       })
     );
 
-    recordAuditLog(req.user!.id, 'VIDEO_DESIGN_RESET', 'app_setting', 'videoDesign');
+    await recordAuditLog(req.user!.id, 'VIDEO_DESIGN_RESET', 'app_setting', 'videoDesign');
     res.json({ preferences: DEFAULT_VIDEO_DESIGN_PREFERENCES });
   });
 
-  router.get('/video-design/presenter/list', (_req, res) => {
-    const db = getDb();
-    const prefs = getResolvedDesignPreferences(db);
+  router.get('/video-design/presenter/list', async (_req, res) => {
+    const db = getAppDb();
+    const prefs = await getResolvedDesignPreferences(db);
     res.json({
       presenterEnabled: prefs.presenterEnabled,
       presenterAssetId: prefs.presenterAssetId,
-      presenters: listPresenterPortraits(db),
+      presenters: await listPresenterPortraits(db),
     });
   });
 
   router.get('/video-design/presenter/file', async (req, res) => {
-    const db = getDb();
-    const prefs = getResolvedDesignPreferences(db);
+    const db = getAppDb();
+    const prefs = await getResolvedDesignPreferences(db);
     const tpl = resolveVideoTemplate(
       typeof req.query.templateId === 'string' && req.query.templateId
         ? req.query.templateId
@@ -1142,7 +1176,7 @@ export function createApiRouter(): Router {
         : req.query.default === '1'
           ? null
           : prefs.presenterAssetId;
-    const resolved = resolveBroadcastAnchorPath(
+    const resolved = await resolveBroadcastAnchorPath(
       db,
       Number.isFinite(qAssetId as number) ? (qAssetId as number) : null,
       tpl.deityKey,
@@ -1187,26 +1221,27 @@ export function createApiRouter(): Router {
     }
     const tmpPath = req.file.path;
     try {
-      const db = getDb();
+      const db = getAppDb();
       const saved = await saveUploadedPresenterPortrait(db, {
         tempFilePath: tmpPath,
         originalName: req.file.originalname,
         title: typeof req.body?.title === 'string' ? req.body.title : undefined,
       });
       const activate = req.body?.activate !== 'false';
-      let prefs = getResolvedDesignPreferences(db);
+      let prefs = await getResolvedDesignPreferences(db);
       if (activate) {
         prefs = {
           ...prefs,
           presenterEnabled: true,
           presenterAssetId: saved.id,
         };
-        db.prepare(
+        await db.run(
           `INSERT INTO app_settings (key, value, updated_at) VALUES ('videoDesign', ?, datetime('now'))
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-        ).run(JSON.stringify(prefs));
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+          JSON.stringify(prefs)
+        );
       }
-      recordAuditLog(req.user!.id, 'PRESENTER_PORTRAIT_UPLOADED', 'media_asset', String(saved.id), {
+      await recordAuditLog(req.user!.id, 'PRESENTER_PORTRAIT_UPLOADED', 'media_asset', String(saved.id), {
         width: saved.width,
         height: saved.height,
         activate,
@@ -1214,7 +1249,7 @@ export function createApiRouter(): Router {
       res.status(201).json({
         presenter: saved,
         preferences: prefs,
-        presenters: listPresenterPortraits(db),
+        presenters: await listPresenterPortraits(db),
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Presenter upload failed.' });
@@ -1229,16 +1264,17 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.delete('/video-design/presenter/:id', requireAdmin, (req: AuthedRequest, res) => {
+  router.delete('/video-design/presenter/:id', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid presenter portrait id.' });
       return;
     }
-    const db = getDb();
-    const row = db
-      .prepare(`SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'presenter_portrait'`)
-      .get(id) as { file_path: string } | undefined;
+    const db = getAppDb();
+    const row = await db.get<{ file_path: string }>(
+      `SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'presenter_portrait'`,
+      id
+    );
     if (!row) {
       res.status(404).json({ error: 'Presenter portrait not found.' });
       return;
@@ -1247,23 +1283,24 @@ export function createApiRouter(): Router {
     if (safePath && fs.existsSync(safePath)) {
       fs.unlinkSync(safePath);
     }
-    db.prepare(`DELETE FROM media_assets WHERE id = ? AND asset_type = 'presenter_portrait'`).run(id);
-    const prev = getResolvedDesignPreferences(db);
+    await db.run(`DELETE FROM media_assets WHERE id = ? AND asset_type = 'presenter_portrait'`, id);
+    const prev = await getResolvedDesignPreferences(db);
     let next = prev;
     if (prev.presenterAssetId === id) {
       next = { ...prev, presenterAssetId: null };
-      db.prepare(
+      await db.run(
         `INSERT INTO app_settings (key, value, updated_at) VALUES ('videoDesign', ?, datetime('now'))
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-      ).run(JSON.stringify(next));
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+        JSON.stringify(next)
+      );
     }
-    recordAuditLog(req.user!.id, 'PRESENTER_PORTRAIT_DELETED', 'media_asset', String(id));
-    res.json({ ok: true, preferences: next, presenters: listPresenterPortraits(db) });
+    await recordAuditLog(req.user!.id, 'PRESENTER_PORTRAIT_DELETED', 'media_asset', String(id));
+    res.json({ ok: true, preferences: next, presenters: await listPresenterPortraits(db) });
   });
 
-  router.get('/video-design/preview-data', (req, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
+  router.get('/video-design/preview-data', async (req, res) => {
+    const db = getAppDb();
+    const loc = await getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
     const dateStr = typeof req.query.date === 'string' && req.query.date ? req.query.date : getTodayInTimezone(loc.timezone);
     const contentType =
       req.query.contentType === 'panchang' ||
@@ -1290,7 +1327,7 @@ export function createApiRouter(): Router {
     const language = req.query.language === 'en' ? 'en' : 'hi';
     const format: VideoFormat =
       req.query.format === 'landscape' || req.query.format === 'square' ? req.query.format : 'vertical';
-    const prefs = getResolvedDesignPreferences(db);
+    const prefs = await getResolvedDesignPreferences(db);
     const template = resolveVideoTemplate(
       typeof req.query.templateId === 'string' && req.query.templateId
         ? req.query.templateId
@@ -1318,7 +1355,8 @@ export function createApiRouter(): Router {
     const validBrandGroupId =
       brandGroupIdParam && Number.isInteger(brandGroupIdParam) && brandGroupIdParam > 0 ? brandGroupIdParam : null;
 
-    const built = buildRichSlidesForContent(db, {
+    const brandIdentity = validBrandGroupId ? await getBrandIdentityForGroup(db, validBrandGroupId) : null;
+    const built = await buildRichSlidesForContent(db, {
       date: dateStr,
       locationId: loc.id,
       contentType,
@@ -1330,7 +1368,7 @@ export function createApiRouter(): Router {
       batchIndex: Number.isFinite(batchIndexParam) ? batchIndexParam : 0,
       hookPhraseId: Number.isFinite(hookPhraseIdParam as number) ? hookPhraseIdParam : null,
       brandGroupId: validBrandGroupId,
-      brandIdentity: validBrandGroupId ? getBrandIdentityForGroup(db, validBrandGroupId) : null,
+      brandIdentity,
     });
 
     const overrideTagline = typeof req.query.ctaTagline === 'string' ? req.query.ctaTagline.trim() : '';
@@ -1374,10 +1412,10 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.get('/videos/triple-hooks', (req, res) => {
+  router.get('/videos/triple-hooks', async (req, res) => {
     try {
-      const db = getDb();
-      const loc = getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
+      const db = getAppDb();
+      const loc = await getLocationById(db, typeof req.query.locationId === 'string' ? req.query.locationId : undefined);
       const dateStr = typeof req.query.date === 'string' && req.query.date ? req.query.date : getTodayInTimezone(loc.timezone);
       const language = req.query.language === 'en' ? 'en' : 'hi';
       const rawSigns =
@@ -1388,8 +1426,8 @@ export function createApiRouter(): Router {
         typeof req.query.batchIndex === 'string' && req.query.batchIndex.trim() ? Number(req.query.batchIndex) : 0;
 
       const slugs = resolveTripleRashiSlugs(rawSigns, Number.isFinite(batchIndex) ? batchIndex : 0);
-      const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
-      const weights = getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
+      const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
+      const weights = await getAppSetting<ScoringWeightsConfig>(db, 'scoringWeights', DEFAULT_SCORING_WEIGHTS);
       const rashiList = slugs.map((slug) => {
         const signMeta = RASHIS.find((r) => r.slug === slug) || RASHIS[0];
         return generateDailyRashifalForSign(signMeta.index, panchang, weights);
@@ -1399,7 +1437,7 @@ export function createApiRouter(): Router {
         language === 'hi' ? rashiList.map((r) => r.hindiName).join(', ') : rashiList.map((r) => r.name).join(', ');
       const seedHex = crypto.createHash('sha256').update(`${dateStr}_${loc.id}_${slugs.join('_')}_${language}`).digest('hex');
 
-      const picked = pickUniqueThreeRashiHook(db, {
+      const picked = await pickUniqueThreeRashiHook(db, {
         date: dateStr,
         language,
         signsLabel,
@@ -1440,7 +1478,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/videos/render', (req: AuthedRequest, res) => {
+  router.post('/videos/render', async (req: AuthedRequest, res) => {
     const schema = z.object({
       contentId: z.number().int().optional(),
       date: z.string().optional(),
@@ -1500,9 +1538,9 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const db = getDb();
+    const db = getAppDb();
     const d = parsed.data;
-    const loc = getLocationById(db, d.locationId);
+    const loc = await getLocationById(db, d.locationId);
     const dateStr = d.date || getTodayInTimezone(loc.timezone);
     const resolvedSignSlug =
       d.contentType === 'rashifal' && d.rashiMode === 'triple'
@@ -1510,7 +1548,7 @@ export function createApiRouter(): Router {
         : d.signOrNumber;
     const jobId = `vid_${dateStr}_${resolvedSignSlug}_${crypto.randomBytes(4).toString('hex')}`;
 
-    const designPrefs = getResolvedDesignPreferences(db);
+    const designPrefs = await getResolvedDesignPreferences(db);
     const resolvedTemplate = resolveVideoTemplate(
       d.templateId || d.themeName || resolveDefaultTemplateForFormat(designPrefs, d.format)
     );
@@ -1519,9 +1557,10 @@ export function createApiRouter(): Router {
 
     let voiceAssetPath: string | undefined;
     if (d.voiceAssetId) {
-      const asset = db.prepare(`SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'voice_audio'`).get(d.voiceAssetId) as
-        | { file_path: string }
-        | undefined;
+      const asset = await db.get<{ file_path: string }>(
+        `SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'voice_audio'`,
+        d.voiceAssetId
+      );
       if (!asset) {
         res.status(404).json({ error: 'Selected voiceover asset was not found.' });
         return;
@@ -1534,7 +1573,7 @@ export function createApiRouter(): Router {
       voiceAssetPath = confined;
     }
 
-    const built = buildRichSlidesForContent(db, {
+    const built = await buildRichSlidesForContent(db, {
       date: dateStr,
       locationId: loc.id,
       contentType: d.contentType,
@@ -1548,6 +1587,7 @@ export function createApiRouter(): Router {
       hookPhraseId: d.hookPhraseId ?? null,
     });
 
+    const brandCfg = await getBrandWatermarkConfig(db);
     const inputManifest = {
       date: dateStr,
       locationId: loc.id,
@@ -1559,7 +1599,7 @@ export function createApiRouter(): Router {
       language: d.language,
       templateId: resolvedTemplate.id,
       animationPresetId: resolvedAnim.id,
-      frameStyle: d.frameStyle ?? resolvedTemplate.defaultFrameStyle ?? getBrandWatermarkConfig(db).frameStyle,
+      frameStyle: d.frameStyle ?? resolvedTemplate.defaultFrameStyle ?? brandCfg.frameStyle,
       includeAudio: d.includeAudio,
       includeBgm: d.includeBgm ?? true,
       voiceProvider: d.voiceProvider,
@@ -1579,12 +1619,16 @@ export function createApiRouter(): Router {
       slidesCount: built.slides.length,
     };
 
-    db.prepare(
+    await db.run(
       `INSERT INTO render_jobs (job_id, job_type, status, progress, format, theme, input_manifest)
-       VALUES (?, 'video_render', 'QUEUED', 0, ?, ?, ?)`
-    ).run(jobId, d.format, effectiveThemeName, JSON.stringify(inputManifest));
+       VALUES (?, 'video_render', 'QUEUED', 0, ?, ?, ?)`,
+      jobId,
+      d.format,
+      effectiveThemeName,
+      JSON.stringify(inputManifest)
+    );
 
-    recordAuditLog(req.user!.id, 'VIDEO_RENDER_QUEUED', 'render_job', jobId, inputManifest);
+    await recordAuditLog(req.user!.id, 'VIDEO_RENDER_QUEUED', 'render_job', jobId, inputManifest);
 
     setImmediate(() => {
       renderVideoJob(db, {
@@ -1633,7 +1677,7 @@ export function createApiRouter(): Router {
   });
 
   // One-click automated daily batch: creates scripts + Neural TTS + animated MP4s + optional social queue
-  router.post('/videos/auto-batch', (req: AuthedRequest, res) => {
+  router.post('/videos/auto-batch', async (req: AuthedRequest, res) => {
     const schema = z.object({
       date: z.string().optional(),
       locationId: z.string().optional(),
@@ -1659,16 +1703,16 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid auto-batch request.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
-    const loc = getLocationById(db, parsed.data.locationId);
+    const db = getAppDb();
+    const loc = await getLocationById(db, parsed.data.locationId);
     const dateStr = parsed.data.date || getTodayInTimezone(loc.timezone);
-    const designPrefs = getResolvedDesignPreferences(db);
+    const designPrefs = await getResolvedDesignPreferences(db);
     const resolvedTemplate = resolveVideoTemplate(
       parsed.data.templateId || parsed.data.themeName || resolveDefaultTemplateForFormat(designPrefs, parsed.data.format)
     );
     const resolvedAnim = resolveAnimationPreset(parsed.data.animationPresetId || designPrefs.currentAnimationId);
 
-    const out = startDailyVideoBatch(db, {
+    const out = await startDailyVideoBatch(db, {
       ...parsed.data,
       date: dateStr,
       locationId: loc.id,
@@ -1678,7 +1722,7 @@ export function createApiRouter(): Router {
       frameStyle: parsed.data.frameStyle as FrameStyleId | undefined,
       voiceProvider: parsed.data.voiceProvider as VoiceProviderId,
     });
-    recordAuditLog(req.user!.id, 'AUTO_VIDEO_BATCH_STARTED', 'render_batch', out.batchId, {
+    await recordAuditLog(req.user!.id, 'AUTO_VIDEO_BATCH_STARTED', 'render_batch', out.batchId, {
       count: out.jobIds.length,
       templateId: resolvedTemplate.id,
       animationPresetId: resolvedAnim.id,
@@ -1687,15 +1731,15 @@ export function createApiRouter(): Router {
     res.status(202).json(out);
   });
 
-  router.get('/videos/jobs', (_req, res) => {
-    const db = getDb();
-    const jobs = db.prepare('SELECT * FROM render_jobs ORDER BY created_at DESC LIMIT 50').all();
+  router.get('/videos/jobs', async (_req, res) => {
+    const db = getAppDb();
+    const jobs = await db.all('SELECT * FROM render_jobs ORDER BY created_at DESC LIMIT 50');
     res.json({ jobs });
   });
 
-  router.get('/videos/jobs/:jobId', (req, res) => {
-    const db = getDb();
-    const job = db.prepare('SELECT * FROM render_jobs WHERE job_id = ?').get(req.params.jobId);
+  router.get('/videos/jobs/:jobId', async (req, res) => {
+    const db = getAppDb();
+    const job = await db.get('SELECT * FROM render_jobs WHERE job_id = ?', req.params.jobId);
     if (!job) {
       res.status(404).json({ error: 'Render job not found.' });
       return;
@@ -1703,24 +1747,24 @@ export function createApiRouter(): Router {
     res.json({ job });
   });
 
-  router.post('/videos/jobs/:jobId/cancel', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const info = db
-      .prepare(
-        `UPDATE render_jobs SET status = 'CANCELLED', error_message = 'Stopped by user.', completed_at = datetime('now')
-         WHERE job_id = ? AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`
-      )
-      .run(req.params.jobId);
+  router.post('/videos/jobs/:jobId/cancel', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
+    const info = await db.run(
+      `UPDATE render_jobs SET status = 'CANCELLED', error_message = 'Stopped by user.', completed_at = datetime('now')
+       WHERE job_id = ? AND status IN ('PENDING', 'QUEUED', 'RUNNING', 'RETRYING')`,
+      req.params.jobId
+    );
     const killed = abortRenderJobProcess(req.params.jobId);
-    recordAuditLog(req.user!.id, 'VIDEO_RENDER_CANCELLED', 'render_job', req.params.jobId, { killed });
+    await recordAuditLog(req.user!.id, 'VIDEO_RENDER_CANCELLED', 'render_job', req.params.jobId, { killed });
     res.json({ ok: info.changes > 0 || killed, killed });
   });
 
-  router.get('/videos/:jobId/playback-url', (req, res) => {
-    const db = getDb();
-    const job = db.prepare('SELECT output_path, status FROM render_jobs WHERE job_id = ?').get(req.params.jobId) as
-      | { output_path: string | null; status: string }
-      | undefined;
+  router.get('/videos/:jobId/playback-url', async (req, res) => {
+    const db = getAppDb();
+    const job = await db.get<{ output_path: string | null; status: string }>(
+      'SELECT output_path, status FROM render_jobs WHERE job_id = ?',
+      req.params.jobId
+    );
     if (!job || job.status !== 'COMPLETED' || !job.output_path) {
       res.status(404).json({ error: 'Validated MP4 output file not available.' });
       return;
@@ -1738,11 +1782,12 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.get('/videos/:jobId/download', (req, res) => {
-    const db = getDb();
-    const job = db.prepare('SELECT output_path, status FROM render_jobs WHERE job_id = ?').get(req.params.jobId) as
-      | { output_path: string | null; status: string }
-      | undefined;
+  router.get('/videos/:jobId/download', async (req, res) => {
+    const db = getAppDb();
+    const job = await db.get<{ output_path: string | null; status: string }>(
+      'SELECT output_path, status FROM render_jobs WHERE job_id = ?',
+      req.params.jobId
+    );
     if (!job || job.status !== 'COMPLETED' || !job.output_path) {
       res.status(404).json({ error: 'Validated MP4 output file not available.' });
       return;
@@ -1766,9 +1811,9 @@ export function createApiRouter(): Router {
     res.json(report);
   });
 
-  router.get('/voice/profiles', (req, res) => {
-    const db = getDb();
-    const rawSettings = getAppSetting<Record<string, unknown>>(db, 'voice', {});
+  router.get('/voice/profiles', async (_req, res) => {
+    const db = getAppDb();
+    const rawSettings = await getAppSetting<Record<string, unknown>>(db, 'voice', {});
     const settings = {
       provider: 'edge_neural_swara',
       mithiVoiceHi: config.mithiDefaultVoiceHi,
@@ -1781,9 +1826,9 @@ export function createApiRouter(): Router {
       pronunciationDictionary: {},
       ...rawSettings,
     };
-    const uploaded = db
-      .prepare(`SELECT * FROM media_assets WHERE asset_type IN ('voice_audio', 'bgm_audio') ORDER BY created_at DESC LIMIT 30`)
-      .all();
+    const uploaded = await db.all(
+      `SELECT * FROM media_assets WHERE asset_type IN ('voice_audio', 'bgm_audio') ORDER BY created_at DESC LIMIT 30`
+    );
     res.json({
       profiles: DEFAULT_VOICE_PROFILES,
       tonePresets: VOICE_TONE_PRESETS,
@@ -1816,8 +1861,8 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid spoken voiceover request.' });
       return;
     }
-    const db = getDb();
-    const voiceSettings = getAppSetting<{
+    const db = getAppDb();
+    const voiceSettings = await getAppSetting<{
       pronunciationDictionary?: Record<string, string>;
       mithiVoiceHi?: string;
       mithiVoiceEn?: string;
@@ -1836,31 +1881,28 @@ export function createApiRouter(): Router {
         volume: parsed.data.volume,
         dictionary: voiceSettings.pronunciationDictionary,
       });
-      const info = db
-        .prepare(
-          `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-           VALUES ('voice_audio', ?, ?, ?, ?)`
-        )
-        .run(
-          `Spoken Voice (${parsed.data.language.toUpperCase()} · ${out.voiceLabel})`,
-          out.filePath,
-          out.fileHash,
-          JSON.stringify({
-            trackRole: out.trackRole,
-            durationSec: out.durationSec,
-            providerUsed: out.providerUsed,
-            voiceLabel: out.voiceLabel,
-            voiceoverProduced: out.voiceoverProduced,
-            isSpeechSynthesis: out.isSpeechSynthesis,
-            normalized: out.normalized,
-            fallbackUsed: Boolean(out.fallbackUsed),
-            fallbackReason: out.fallbackReason || null,
-            pitchHz: out.pitchHz ?? parsed.data.pitch,
-            voiceTone: out.voiceTone ?? parsed.data.tone,
-            sizeBytes: out.sizeBytes,
-          })
-        );
-      recordAuditLog(req.user!.id, 'VOICE_GENERATED', 'media_asset', String(info.lastInsertRowid));
+      const info = await db.run(
+        `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
+         VALUES ('voice_audio', ?, ?, ?, ?)`,
+        `Spoken Voice (${parsed.data.language.toUpperCase()} · ${out.voiceLabel})`,
+        out.filePath,
+        out.fileHash,
+        JSON.stringify({
+          trackRole: out.trackRole,
+          durationSec: out.durationSec,
+          providerUsed: out.providerUsed,
+          voiceLabel: out.voiceLabel,
+          voiceoverProduced: out.voiceoverProduced,
+          isSpeechSynthesis: out.isSpeechSynthesis,
+          normalized: out.normalized,
+          fallbackUsed: Boolean(out.fallbackUsed),
+          fallbackReason: out.fallbackReason || null,
+          pitchHz: out.pitchHz ?? parsed.data.pitch,
+          voiceTone: out.voiceTone ?? parsed.data.tone,
+          sizeBytes: out.sizeBytes,
+        })
+      );
+      await recordAuditLog(req.user!.id, 'VOICE_GENERATED', 'media_asset', String(info.lastInsertRowid));
       res.json({ id: Number(info.lastInsertRowid), ...out });
     } catch (err) {
       if (err instanceof VoiceProviderUnavailableError) {
@@ -1886,27 +1928,24 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid BGM configuration.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const out = await generateBackgroundMusicBed(parsed.data);
-    const info = db
-      .prepare(
-        `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-         VALUES ('bgm_audio', ?, ?, ?, ?)`
-      )
-      .run(
-        `Vedic Harmonic BGM (${out.durationSec}s)`,
-        out.filePath,
-        out.fileHash,
-        JSON.stringify({
-          trackRole: out.trackRole,
-          durationSec: out.durationSec,
-          providerUsed: out.providerUsed,
-          voiceoverProduced: false,
-          isSpeechSynthesis: false,
-          sizeBytes: out.sizeBytes,
-        })
-      );
-    recordAuditLog(req.user!.id, 'BGM_GENERATED', 'media_asset', String(info.lastInsertRowid));
+    const info = await db.run(
+      `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
+       VALUES ('bgm_audio', ?, ?, ?, ?)`,
+      `Vedic Harmonic BGM (${out.durationSec}s)`,
+      out.filePath,
+      out.fileHash,
+      JSON.stringify({
+        trackRole: out.trackRole,
+        durationSec: out.durationSec,
+        providerUsed: out.providerUsed,
+        voiceoverProduced: false,
+        isSpeechSynthesis: false,
+        sizeBytes: out.sizeBytes,
+      })
+    );
+    await recordAuditLog(req.user!.id, 'BGM_GENERATED', 'media_asset', String(info.lastInsertRowid));
     res.json({ id: Number(info.lastInsertRowid), ...out });
   });
 
@@ -1941,29 +1980,26 @@ export function createApiRouter(): Router {
       const buf = fs.readFileSync(destPath);
       const fileHash = crypto.createHash('sha256').update(buf).digest('hex');
 
-      const db = getDb();
-      const info = db
-        .prepare(
-          `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-           VALUES ('voice_audio', ?, ?, ?, ?)`
-        )
-        .run(
-          req.body?.title || finalName,
-          destPath,
-          fileHash,
-          JSON.stringify({
-            trackRole: 'spoken_voiceover',
-            providerUsed: 'manual_upload',
-            voiceoverProduced: true,
-            isSpeechSynthesis: false,
-            normalized: true,
-            durationSec: normReport.durationSec,
-            codec: normReport.codec,
-            sampleRate: normReport.sampleRate,
-            sizeBytes: buf.length,
-          })
-        );
-      recordAuditLog(req.user!.id, 'VOICE_UPLOADED', 'media_asset', String(info.lastInsertRowid));
+      const db = getAppDb();
+      const info = await db.run(
+        `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
+         VALUES ('voice_audio', ?, ?, ?, ?)`,
+        req.body?.title || finalName,
+        destPath,
+        fileHash,
+        JSON.stringify({
+          trackRole: 'spoken_voiceover',
+          providerUsed: 'manual_upload',
+          voiceoverProduced: true,
+          isSpeechSynthesis: false,
+          normalized: true,
+          durationSec: normReport.durationSec,
+          codec: normReport.codec,
+          sampleRate: normReport.sampleRate,
+          sizeBytes: buf.length,
+        })
+      );
+      await recordAuditLog(req.user!.id, 'VOICE_UPLOADED', 'media_asset', String(info.lastInsertRowid));
       res.status(201).json({
         id: Number(info.lastInsertRowid),
         fileName: finalName,
@@ -1977,16 +2013,14 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.get('/media/:id/playback-url', (req, res) => {
+  router.get('/media/:id/playback-url', async (req, res) => {
     const assetId = Number(req.params.id);
     if (!Number.isInteger(assetId) || assetId < 1) {
       res.status(400).json({ error: 'Invalid media asset id.' });
       return;
     }
-    const db = getDb();
-    const asset = db.prepare('SELECT file_path FROM media_assets WHERE id = ?').get(assetId) as
-      | { file_path: string }
-      | undefined;
+    const db = getAppDb();
+    const asset = await db.get<{ file_path: string }>('SELECT file_path FROM media_assets WHERE id = ?', assetId);
     if (!asset) {
       res.status(404).json({ error: 'Media asset not found.' });
       return;
@@ -2004,11 +2038,12 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.get('/media/:id/stream', (req, res) => {
-    const db = getDb();
-    const asset = db.prepare('SELECT file_path, asset_type FROM media_assets WHERE id = ?').get(Number(req.params.id)) as
-      | { file_path: string; asset_type: string }
-      | undefined;
+  router.get('/media/:id/stream', async (req, res) => {
+    const db = getAppDb();
+    const asset = await db.get<{ file_path: string; asset_type: string }>(
+      'SELECT file_path, asset_type FROM media_assets WHERE id = ?',
+      Number(req.params.id)
+    );
     if (!asset) {
       res.status(404).json({ error: 'Media asset not found.' });
       return;
@@ -2033,11 +2068,11 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- CREATIVE STUDIO ----------------
-  router.get('/creatives', (_req, res) => {
-    const db = getDb();
-    const items = db
-      .prepare(`SELECT * FROM media_assets WHERE asset_type = 'creative_png' ORDER BY created_at DESC LIMIT 36`)
-      .all();
+  router.get('/creatives', async (_req, res) => {
+    const db = getAppDb();
+    const items = await db.all(
+      `SELECT * FROM media_assets WHERE asset_type = 'creative_png' ORDER BY created_at DESC LIMIT 36`
+    );
     res.json({ items });
   });
 
@@ -2068,18 +2103,19 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid creative configuration.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const d = parsed.data;
-    const loc = getLocationById(db, d.locationId);
+    const loc = await getLocationById(db, d.locationId);
     const dateStr = d.date || getTodayInTimezone(loc.timezone);
-    const panchang = getOrComputeDailyAstronomy(db, dateStr, loc.id);
+    const panchang = await getOrComputeDailyAstronomy(db, dateStr, loc.id);
     const signMeta = RASHIS.find((r) => r.slug === d.signSlug) || RASHIS[0];
     const rashi = generateDailyRashifalForSign(signMeta.index, panchang);
-    const designPrefs = getResolvedDesignPreferences(db);
+    const designPrefs = await getResolvedDesignPreferences(db);
     const resolvedTemplate = resolveVideoTemplate(d.templateId || d.themeName || designPrefs.currentTemplateId);
     const effectiveThemeName = resolvedTemplate.name;
+    const brandCfg = await getBrandWatermarkConfig(db);
     const effectiveFrameStyle =
-      (d.frameStyle as FrameStyleId | undefined) ?? resolvedTemplate.defaultFrameStyle ?? getBrandWatermarkConfig(db).frameStyle;
+      (d.frameStyle as FrameStyleId | undefined) ?? resolvedTemplate.defaultFrameStyle ?? brandCfg.frameStyle;
 
     const kicker = `${dateStr} · ${loc.name}`;
     let headline = '';
@@ -2144,34 +2180,31 @@ export function createApiRouter(): Router {
       metrics,
     });
 
-    const info = db
-      .prepare(
-        `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
-         VALUES ('creative_png', ?, ?, ?, ?)`
-      )
-      .run(
-        `${d.format} (${headline})`,
-        rendered.filePath,
-        rendered.fileHash,
-        JSON.stringify({
-          date: dateStr,
-          format: d.format,
-          theme: effectiveThemeName,
-          templateId: resolvedTemplate.id,
-          frameStyle: effectiveFrameStyle,
-          width: rendered.width,
-          height: rendered.height,
-          sizeBytes: rendered.sizeBytes,
-        })
-      );
+    const info = await db.run(
+      `INSERT INTO media_assets (asset_type, title, file_path, file_hash, metadata)
+       VALUES ('creative_png', ?, ?, ?, ?)`,
+      `${d.format} (${headline})`,
+      rendered.filePath,
+      rendered.fileHash,
+      JSON.stringify({
+        date: dateStr,
+        format: d.format,
+        theme: effectiveThemeName,
+        templateId: resolvedTemplate.id,
+        frameStyle: effectiveFrameStyle,
+        width: rendered.width,
+        height: rendered.height,
+        sizeBytes: rendered.sizeBytes,
+      })
+    );
 
-    recordAuditLog(req.user!.id, 'CREATIVE_GENERATED', 'media_asset', String(info.lastInsertRowid));
+    await recordAuditLog(req.user!.id, 'CREATIVE_GENERATED', 'media_asset', String(info.lastInsertRowid));
     res.status(201).json({ id: Number(info.lastInsertRowid), ...rendered });
   });
 
   // ---------------- PHRASE BANK MANAGER ----------------
-  router.get('/phrases', (req, res) => {
-    const db = getDb();
+  router.get('/phrases', async (req, res) => {
+    const db = getAppDb();
     const conditions: string[] = [];
     const params: unknown[] = [];
     if (typeof req.query.language === 'string' && req.query.language) {
@@ -2187,11 +2220,11 @@ export function createApiRouter(): Router {
       params.push(req.query.sentiment);
     }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const phrases = db.prepare(`SELECT * FROM phrases ${where} ORDER BY category ASC, id ASC`).all(...params);
+    const phrases = await db.all(`SELECT * FROM phrases ${where} ORDER BY category ASC, id ASC`, ...params);
     res.json({ phrases });
   });
 
-  router.post('/phrases', (req: AuthedRequest, res) => {
+  router.post('/phrases', async (req: AuthedRequest, res) => {
     const schema = z.object({
       phraseKey: z.string().min(3).max(60),
       language: z.enum(['hi', 'en']),
@@ -2209,34 +2242,33 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid phrase payload.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const d = parsed.data;
     try {
-      const info = db
-        .prepare(
-          `INSERT INTO phrases (phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, brand_group_id, is_active)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-        )
-        .run(
-          d.phraseKey.trim(),
-          d.language,
-          d.category.trim(),
-          d.sentiment,
-          d.planet || null,
-          d.house ?? null,
-          d.text.trim(),
-          JSON.stringify(d.tags),
-          d.cooldownDays,
-          d.brandGroupId ?? null
-        );
-      recordAuditLog(req.user!.id, 'PHRASE_CREATED', 'phrase', String(info.lastInsertRowid));
+      const info = await db.run(
+        `INSERT INTO phrases (phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, brand_group_id, is_active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        d.phraseKey.trim(),
+        d.language,
+        d.category.trim(),
+        d.sentiment,
+        d.planet || null,
+        d.house ?? null,
+        d.text.trim(),
+        JSON.stringify(d.tags),
+        d.cooldownDays,
+        d.brandGroupId ?? null
+      );
+      await recordAuditLog(req.user!.id, 'PHRASE_CREATED', 'phrase', String(info.lastInsertRowid));
       res.status(201).json({ id: Number(info.lastInsertRowid) });
     } catch (err) {
-      res.status(409).json({ error: err instanceof Error ? err.message : 'Phrase key already exists.' });
+      res.status(409).json({
+        error: isUniqueConstraintError(err) ? 'Phrase key already exists.' : err instanceof Error ? err.message : 'Phrase key already exists.',
+      });
     }
   });
 
-  router.patch('/phrases/:id', (req: AuthedRequest, res) => {
+  router.patch('/phrases/:id', async (req: AuthedRequest, res) => {
     const schema = z.object({
       text: z.string().min(6).max(600).optional(),
       sentiment: z.enum(['positive', 'neutral', 'cautious']).optional(),
@@ -2249,18 +2281,17 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid phrase update.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const id = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM phrases WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    const existing = await db.get<Record<string, unknown>>('SELECT * FROM phrases WHERE id = ?', id);
     if (!existing) {
       res.status(404).json({ error: 'Phrase not found.' });
       return;
     }
-    db.prepare(
+    await db.run(
       `UPDATE phrases
        SET text = ?, sentiment = ?, cooldown_days = ?, is_active = ?, brand_group_id = ?
-       WHERE id = ?`
-    ).run(
+       WHERE id = ?`,
       parsed.data.text ?? existing.text,
       parsed.data.sentiment ?? existing.sentiment,
       parsed.data.cooldownDays ?? existing.cooldown_days,
@@ -2268,37 +2299,35 @@ export function createApiRouter(): Router {
       parsed.data.brandGroupId !== undefined ? parsed.data.brandGroupId : existing.brand_group_id,
       id
     );
-    recordAuditLog(req.user!.id, 'PHRASE_UPDATED', 'phrase', String(id));
+    await recordAuditLog(req.user!.id, 'PHRASE_UPDATED', 'phrase', String(id));
     res.json({ ok: true });
   });
 
-  router.delete('/phrases/:id', requireAdmin, (req: AuthedRequest, res) => {
-    const db = getDb();
+  router.delete('/phrases/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const db = getAppDb();
     const id = Number(req.params.id);
-    db.prepare('DELETE FROM phrases WHERE id = ?').run(id);
-    recordAuditLog(req.user!.id, 'PHRASE_DELETED', 'phrase', String(id));
+    await db.run('DELETE FROM phrases WHERE id = ?', id);
+    await recordAuditLog(req.user!.id, 'PHRASE_DELETED', 'phrase', String(id));
     res.json({ ok: true });
   });
 
-  router.get('/phrases/history', (_req, res) => {
-    const db = getDb();
-    const history = db
-      .prepare(
-        `SELECT ph.*, p.phrase_key, p.language, p.category, p.text
-         FROM phrase_history ph
-         JOIN phrases p ON p.id = ph.phrase_id
-         ORDER BY ph.used_at DESC LIMIT 100`
-      )
-      .all();
+  router.get('/phrases/history', async (_req, res) => {
+    const db = getAppDb();
+    const history = await db.all(
+      `SELECT ph.*, p.phrase_key, p.language, p.category, p.text
+       FROM phrase_history ph
+       JOIN phrases p ON p.id = ph.phrase_id
+       ORDER BY ph.used_at DESC LIMIT 100`
+    );
     res.json({ history });
   });
 
-  router.get('/phrases/cooldowns', (_req, res) => {
-    const db = getDb();
-    res.json(getUniquenessReport(db));
+  router.get('/phrases/cooldowns', async (_req, res) => {
+    const db = getAppDb();
+    res.json(await getUniquenessReport(db));
   });
 
-  router.post('/phrases/import', (req: AuthedRequest, res) => {
+  router.post('/phrases/import', async (req: AuthedRequest, res) => {
     const schema = z.array(
       z.object({
         phraseKey: z.string().min(3),
@@ -2317,15 +2346,13 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid JSON phrase array.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
-    const stmt = db.prepare(
-      `INSERT OR IGNORE INTO phrases (phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-    );
+    const db = getAppDb();
     let inserted = 0;
-    const tx = db.transaction(() => {
+    await db.transaction(async (tx) => {
       for (const p of parsed.data) {
-        const info = stmt.run(
+        const info = await tx.run(
+          `INSERT OR IGNORE INTO phrases (phrase_key, language, category, sentiment, planet, house, text, tags, cooldown_days, is_active)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
           p.phraseKey,
           p.language,
           p.category,
@@ -2339,49 +2366,44 @@ export function createApiRouter(): Router {
         inserted += info.changes;
       }
     });
-    tx();
-    recordAuditLog(req.user!.id, 'PHRASES_IMPORTED', 'phrase', null, { inserted });
+    await recordAuditLog(req.user!.id, 'PHRASES_IMPORTED', 'phrase', null, { inserted });
     res.json({ inserted, totalSubmitted: parsed.data.length });
   });
 
-  router.get('/phrases/export', (_req, res) => {
-    const db = getDb();
-    const phrases = db.prepare('SELECT * FROM phrases ORDER BY id ASC').all();
+  router.get('/phrases/export', async (_req, res) => {
+    const db = getAppDb();
+    const phrases = await db.all('SELECT * FROM phrases ORDER BY id ASC');
     res.setHeader('Content-Disposition', 'attachment; filename="dashamarg_phrases.json"');
     res.json({ phrases });
   });
 
   // ---------------- CALENDAR ----------------
-  router.get('/calendar', (_req, res) => {
-    const db = getDb();
-    const days = db
-      .prepare(
-        `SELECT date,
-                COUNT(*) as total_items,
-                SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END) as approved_items,
-                SUM(CASE WHEN approval_status = 'published' THEN 1 ELSE 0 END) as published_items,
-                SUM(CASE WHEN approval_status = 'draft' THEN 1 ELSE 0 END) as draft_items
-         FROM daily_content
-         GROUP BY date
-         ORDER BY date DESC LIMIT 30`
-      )
-      .all();
-    const jobs = db
-      .prepare(
-        `SELECT job_id, job_type, status, progress, format, theme, input_manifest, error_message, created_at
-         FROM render_jobs ORDER BY created_at DESC LIMIT 30`
-      )
-      .all();
+  router.get('/calendar', async (_req, res) => {
+    const db = getAppDb();
+    const days = await db.all(
+      `SELECT date,
+              COUNT(*) as total_items,
+              SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END) as approved_items,
+              SUM(CASE WHEN approval_status = 'published' THEN 1 ELSE 0 END) as published_items,
+              SUM(CASE WHEN approval_status = 'draft' THEN 1 ELSE 0 END) as draft_items
+       FROM daily_content
+       GROUP BY date
+       ORDER BY date DESC LIMIT 30`
+    );
+    const jobs = await db.all(
+      `SELECT job_id, job_type, status, progress, format, theme, input_manifest, error_message, created_at
+       FROM render_jobs ORDER BY created_at DESC LIMIT 30`
+    );
     res.json({ days, jobs });
   });
 
   // ---------------- EXPORTS (ZIP + CSV) ----------------
   router.post('/exports/daily', async (req: AuthedRequest, res) => {
-    const db = getDb();
-    const loc = getLocationById(db, req.body?.locationId);
+    const db = getAppDb();
+    const loc = await getLocationById(db, req.body?.locationId);
     const dateStr = typeof req.body?.date === 'string' ? req.body.date : getTodayInTimezone(loc.timezone);
     const result = await buildDailyExportZip(db, { date: dateStr, locationId: loc.id });
-    recordAuditLog(req.user!.id, 'EXPORT_ZIP_CREATED', 'export', result.fileName, {
+    await recordAuditLog(req.user!.id, 'EXPORT_ZIP_CREATED', 'export', result.fileName, {
       includedFiles: result.includedFiles.length,
     });
     res.json({
@@ -2392,11 +2414,11 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.get('/exports', (_req, res) => {
-    const db = getDb();
-    const exportsList = db
-      .prepare(`SELECT * FROM media_assets WHERE asset_type = 'export_zip' ORDER BY created_at DESC LIMIT 20`)
-      .all();
+  router.get('/exports', async (_req, res) => {
+    const db = getAppDb();
+    const exportsList = await db.all(
+      `SELECT * FROM media_assets WHERE asset_type = 'export_zip' ORDER BY created_at DESC LIMIT 20`
+    );
     res.json({ exports: exportsList });
   });
 
@@ -2411,13 +2433,13 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- SETTINGS, USERS & BACKUPS (ADMIN PROTECTED) ----------------
-  router.get('/settings', (_req, res) => {
-    const db = getDb();
-    const rows = db.prepare('SELECT key, value, updated_at FROM app_settings').all() as Array<{
+  router.get('/settings', async (_req, res) => {
+    const db = getAppDb();
+    const rows = await db.all<{
       key: string;
       value: string;
       updated_at: string;
-    }>;
+    }>('SELECT key, value, updated_at FROM app_settings');
     const settings: Record<string, unknown> = {};
     for (const r of rows) {
       settings[r.key] = JSON.parse(r.value);
@@ -2425,8 +2447,8 @@ export function createApiRouter(): Router {
     res.json({ settings });
   });
 
-  router.patch('/settings/:key', requireAdmin, (req: AuthedRequest, res) => {
-    const db = getDb();
+  router.patch('/settings/:key', requireAdmin, async (req: AuthedRequest, res) => {
+    const db = getAppDb();
     const key = req.params.key;
     const allowedKeys = new Set([
       'brand',
@@ -2442,19 +2464,21 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: `Unsupported settings key: ${key}` });
       return;
     }
-    db.prepare(
+    await db.run(
       `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    ).run(key, JSON.stringify(req.body));
-    recordAuditLog(req.user!.id, 'SETTINGS_UPDATED', 'app_setting', key);
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+      key,
+      JSON.stringify(req.body)
+    );
+    await recordAuditLog(req.user!.id, 'SETTINGS_UPDATED', 'app_setting', key);
     res.json({ ok: true, key, value: req.body });
   });
 
-  router.get('/users', requireAdmin, (_req, res) => {
-    const db = getDb();
-    const users = db
-      .prepare('SELECT id, email, full_name, role, is_active, created_at, last_login FROM users ORDER BY id ASC')
-      .all();
+  router.get('/users', requireAdmin, async (_req, res) => {
+    const db = getAppDb();
+    const users = await db.all(
+      'SELECT id, email, full_name, role, is_active, created_at, last_login FROM users ORDER BY id ASC'
+    );
     res.json({ users });
   });
 
@@ -2470,30 +2494,34 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid user payload.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const hash = await hashPassword(parsed.data.password);
     try {
-      const info = db
-        .prepare(`INSERT INTO users (email, full_name, password_hash, role) VALUES (?, ?, ?, ?)`)
-        .run(parsed.data.email.toLowerCase(), parsed.data.fullName, hash, parsed.data.role);
-      recordAuditLog(req.user!.id, 'USER_CREATED', 'user', String(info.lastInsertRowid), { role: parsed.data.role });
+      const info = await db.run(
+        `INSERT INTO users (email, full_name, password_hash, role) VALUES (?, ?, ?, ?)`,
+        parsed.data.email.toLowerCase(),
+        parsed.data.fullName,
+        hash,
+        parsed.data.role
+      );
+      await recordAuditLog(req.user!.id, 'USER_CREATED', 'user', String(info.lastInsertRowid), { role: parsed.data.role });
       res.status(201).json({ id: Number(info.lastInsertRowid) });
     } catch {
       res.status(409).json({ error: 'A user with that email already exists.' });
     }
   });
 
-  router.patch('/users/:id/status', requireAdmin, (req: AuthedRequest, res) => {
+  router.patch('/users/:id/status', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (id === req.user!.id) {
       res.status(400).json({ error: 'Cannot deactivate your own active admin session.' });
       return;
     }
     const isActive = req.body?.isActive ? 1 : 0;
-    const db = getDb();
-    db.prepare('UPDATE users SET is_active = ? WHERE id = ?').run(isActive, id);
-    if (!isActive) revokeAllUserRefreshTokens(id);
-    recordAuditLog(req.user!.id, 'USER_STATUS_CHANGED', 'user', String(id), { isActive });
+    const db = getAppDb();
+    await db.run('UPDATE users SET is_active = ? WHERE id = ?', isActive, id);
+    if (!isActive) await revokeAllUserRefreshTokens(id);
+    await recordAuditLog(req.user!.id, 'USER_STATUS_CHANGED', 'user', String(id), { isActive });
     res.json({ ok: true });
   });
 
@@ -2505,36 +2533,34 @@ export function createApiRouter(): Router {
       return;
     }
     const id = Number(req.params.id);
-    const db = getDb();
-    const target = db.prepare('SELECT id FROM users WHERE id = ?').get(id);
+    const db = getAppDb();
+    const target = await db.get('SELECT id FROM users WHERE id = ?', id);
     if (!target) {
       res.status(404).json({ error: 'User not found.' });
       return;
     }
     const nextHash = await hashPassword(parsed.data.newPassword);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(nextHash, id);
-    revokeAllUserRefreshTokens(id);
-    recordAuditLog(req.user!.id, 'ADMIN_RESET_PASSWORD', 'user', String(id));
+    await db.run('UPDATE users SET password_hash = ? WHERE id = ?', nextHash, id);
+    await revokeAllUserRefreshTokens(id);
+    await recordAuditLog(req.user!.id, 'ADMIN_RESET_PASSWORD', 'user', String(id));
     res.json({ ok: true });
   });
 
-  router.post('/users/:id/revoke-sessions', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/users/:id/revoke-sessions', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
-    revokeAllUserRefreshTokens(id);
-    recordAuditLog(req.user!.id, 'ADMIN_REVOKED_SESSIONS', 'user', String(id));
+    await revokeAllUserRefreshTokens(id);
+    await recordAuditLog(req.user!.id, 'ADMIN_REVOKED_SESSIONS', 'user', String(id));
     res.json({ ok: true });
   });
 
-  router.get('/audit-logs', requireAdmin, (_req, res) => {
-    const db = getDb();
-    const logs = db
-      .prepare(
-        `SELECT al.*, u.email as user_email
-         FROM audit_logs al
-         LEFT JOIN users u ON u.id = al.user_id
-         ORDER BY al.created_at DESC LIMIT 80`
-      )
-      .all();
+  router.get('/audit-logs', requireAdmin, async (_req, res) => {
+    const db = getAppDb();
+    const logs = await db.all(
+      `SELECT al.*, u.email as user_email
+       FROM audit_logs al
+       LEFT JOIN users u ON u.id = al.user_id
+       ORDER BY al.created_at DESC LIMIT 80`
+    );
     res.json({ logs });
   });
 
@@ -2545,7 +2571,7 @@ export function createApiRouter(): Router {
   router.post('/system/backup', requireAdmin, async (req: AuthedRequest, res) => {
     const db = getDb();
     const backup = await createSqliteBackup(db);
-    recordAuditLog(req.user!.id, 'SYSTEM_BACKUP_CREATED', 'database', backup.fileName, {
+    await recordAuditLog(req.user!.id, 'SYSTEM_BACKUP_CREATED', 'database', backup.fileName, {
       sizeBytes: backup.sizeBytes,
       sha256: backup.sha256,
       integrityCheck: backup.integrityCheck,
@@ -2556,7 +2582,7 @@ export function createApiRouter(): Router {
   router.get('/system/diagnostics', requireAdmin, async (req, res) => {
     try {
       const live = req.query.live === '1' || req.query.live === 'true';
-      const report = await runSystemDiagnostics(getDb(), { live });
+      const report = await runSystemDiagnostics(getAppDb(), { live });
       res.json(report);
     } catch (err) {
       res.status(500).json({
@@ -2567,8 +2593,7 @@ export function createApiRouter(): Router {
 
   router.get('/system/database', requireAdmin, async (_req, res) => {
     try {
-      const db = getDb();
-      const preference = getDatabaseBackendPreference(db);
+      const preference = await getDatabaseBackendPreference();
       const postgres = await probePostgresConnection();
       const effective = resolveEffectiveDatabaseStatus(preference, postgres);
       res.json({ preference, effective, postgres });
@@ -2594,9 +2619,9 @@ export function createApiRouter(): Router {
     }
 
     try {
-      const db = getDb();
+      const db = getAppDb();
       const result = await setDatabaseBackendPreference(db, parsed.data.mode, req.user!.email);
-      recordAuditLog(req.user!.id, 'DATABASE_BACKEND_CHANGED', 'database', parsed.data.mode, {
+      await recordAuditLog(req.user!.id, 'DATABASE_BACKEND_CHANGED', 'database', parsed.data.mode, {
         selectedMode: result.preference.mode,
         activeQueueDb: result.effective.activeQueueDb,
         pgHost: result.pgProbe.targetHost,
@@ -2617,13 +2642,33 @@ export function createApiRouter(): Router {
     }
   });
 
-  // ---------------- SOCIAL AUTOMATION & ENCRYPTED CREDENTIALS ----------------
-  router.get('/social/accounts', (_req, res) => {
-    const db = getDb();
-    res.json({ accounts: listPublicSocialAccounts(db) });
+  router.post('/system/database/migrate-to-postgres', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const result = await runOneClickSqliteToPostgresMigration();
+      await recordAuditLog(req.user!.id, 'DATABASE_MIGRATED_TO_POSTGRES', 'database', 'postgres', {
+        verified: result.verified,
+        totalTables: result.totalTables,
+        totalRowsMigrated: result.totalRowsMigrated,
+        sqlSha256: result.sqlSha256,
+        durationMs: result.durationMs,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof DatabaseSwitchError) {
+        res.status(err.statusCode).json({ error: err.message, postgres: err.pgProbe });
+        return;
+      }
+      res.status(500).json({ error: sanitizePgErrorMessage(err) });
+    }
   });
 
-  router.post('/social/accounts/:platform', requireAdmin, (req: AuthedRequest, res) => {
+  // ---------------- SOCIAL AUTOMATION & ENCRYPTED CREDENTIALS ----------------
+  router.get('/social/accounts', async (_req, res) => {
+    const db = getAppDb();
+    res.json({ accounts: await listPublicSocialAccounts(db) });
+  });
+
+  router.post('/social/accounts/:platform', requireAdmin, async (req: AuthedRequest, res) => {
     const platformParsed = z.enum(['youtube', 'instagram', 'facebook', 'twitter']).safeParse(req.params.platform);
     if (!platformParsed.success) {
       res.status(400).json({ error: 'Unsupported social platform.' });
@@ -2643,17 +2688,17 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid social account configuration.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
-    saveSocialAccountConfig(db, {
+    const db = getAppDb();
+    await saveSocialAccountConfig(db, {
       platform: platformParsed.data as SocialPlatform,
       ...parsed.data,
     });
-    recordAuditLog(req.user!.id, 'SOCIAL_ACCOUNT_UPDATED', 'social_account', platformParsed.data, {
+    await recordAuditLog(req.user!.id, 'SOCIAL_ACCOUNT_UPDATED', 'social_account', platformParsed.data, {
       isEnabled: parsed.data.isEnabled,
       dailyCap: parsed.data.dailyCap,
       minIntervalMinutes: parsed.data.minIntervalMinutes,
     });
-    res.json({ ok: true, accounts: listPublicSocialAccounts(db) });
+    res.json({ ok: true, accounts: await listPublicSocialAccounts(db) });
   });
 
   router.post('/social/accounts/:platform/test', requireAdmin, async (req: AuthedRequest, res) => {
@@ -2662,23 +2707,23 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Unsupported social platform.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const result = await verifySocialAccountConnection(db, platformParsed.data as SocialPlatform);
-    recordAuditLog(req.user!.id, 'SOCIAL_CONNECTION_TESTED', 'social_account', platformParsed.data, {
+    await recordAuditLog(req.user!.id, 'SOCIAL_CONNECTION_TESTED', 'social_account', platformParsed.data, {
       ok: result.ok,
     });
     res.status(result.ok ? 200 : 400).json(result);
   });
 
-  router.get('/social/queue', (_req, res) => {
-    const db = getDb();
-    const queue = db
-      .prepare('SELECT * FROM social_publish_queue ORDER BY created_at DESC, scheduled_for_utc ASC LIMIT 100')
-      .all();
+  router.get('/social/queue', async (_req, res) => {
+    const db = getAppDb();
+    const queue = await db.all(
+      'SELECT * FROM social_publish_queue ORDER BY created_at DESC, scheduled_for_utc ASC LIMIT 100'
+    );
     res.json({ queue });
   });
 
-  router.post('/social/queue', (req: AuthedRequest, res) => {
+  router.post('/social/queue', async (req: AuthedRequest, res) => {
     const schema = z.object({
       jobId: z.string().min(3),
       platforms: z.array(z.enum(['youtube', 'instagram', 'facebook', 'twitter'])).optional(),
@@ -2689,38 +2734,39 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid schedule request.' });
       return;
     }
-    const db = getDb();
-    const out = scheduleVideoToSocialQueue(db, {
+    const db = getAppDb();
+    const out = await scheduleVideoToSocialQueue(db, {
       jobId: parsed.data.jobId,
       platforms: parsed.data.platforms as SocialPlatform[] | undefined,
       startDelayMinutes: parsed.data.startDelayMinutes,
     });
-    recordAuditLog(req.user!.id, 'SOCIAL_POSTS_SCHEDULED', 'social_publish_queue', parsed.data.jobId, out);
+    await recordAuditLog(req.user!.id, 'SOCIAL_POSTS_SCHEDULED', 'social_publish_queue', parsed.data.jobId, out);
     res.json(out);
   });
 
   router.post('/social/queue/process', requireAdmin, async (req: AuthedRequest, res) => {
-    const db = getDb();
+    const db = getAppDb();
     const result = await processDueSocialQueue(db, 10);
-    recordAuditLog(req.user!.id, 'SOCIAL_QUEUE_PROCESSED', 'social_publish_queue', null, result);
+    await recordAuditLog(req.user!.id, 'SOCIAL_QUEUE_PROCESSED', 'social_publish_queue', null, result);
     res.json(result);
   });
 
-  router.post('/social/queue/:id/cancel', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const info = db
-      .prepare(`UPDATE social_publish_queue SET status = 'CANCELLED' WHERE id = ? AND status = 'SCHEDULED'`)
-      .run(Number(req.params.id));
-    recordAuditLog(req.user!.id, 'SOCIAL_POST_CANCELLED', 'social_publish_queue', req.params.id);
+  router.post('/social/queue/:id/cancel', async (req: AuthedRequest, res) => {
+    const db = getAppDb();
+    const info = await db.run(
+      `UPDATE social_publish_queue SET status = 'CANCELLED' WHERE id = ? AND status = 'SCHEDULED'`,
+      Number(req.params.id)
+    );
+    await recordAuditLog(req.user!.id, 'SOCIAL_POST_CANCELLED', 'social_publish_queue', req.params.id);
     res.json({ ok: info.changes > 0 });
   });
 
   // ---------------- BRANDING & VIDEO WATERMARK ----------------
-  router.get('/branding', (_req, res) => {
-    const db = getDb();
+  router.get('/branding', async (_req, res) => {
+    const db = getAppDb();
     res.json({
-      config: getBrandWatermarkConfig(db),
-      logos: listBrandLogos(db),
+      config: await getBrandWatermarkConfig(db),
+      logos: await listBrandLogos(db),
     });
   });
 
@@ -2731,7 +2777,7 @@ export function createApiRouter(): Router {
     }
     const tmpPath = req.file.path;
     try {
-      const db = getDb();
+      const db = getAppDb();
       const activateAsDefault = req.body?.activateAsDefault !== 'false';
       const saved = await saveUploadedBrandLogo(db, {
         tempFilePath: tmpPath,
@@ -2739,15 +2785,15 @@ export function createApiRouter(): Router {
         title: typeof req.body?.title === 'string' ? req.body.title : undefined,
         activateAsDefault,
       });
-      recordAuditLog(req.user!.id, 'BRAND_LOGO_UPLOADED', 'media_asset', String(saved.id), {
+      await recordAuditLog(req.user!.id, 'BRAND_LOGO_UPLOADED', 'media_asset', String(saved.id), {
         width: saved.width,
         height: saved.height,
         activateAsDefault,
       });
       res.status(201).json({
         logo: saved,
-        config: getBrandWatermarkConfig(db),
-        logos: listBrandLogos(db),
+        config: await getBrandWatermarkConfig(db),
+        logos: await listBrandLogos(db),
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Logo upload failed.' });
@@ -2762,7 +2808,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.patch('/branding/settings', (req: AuthedRequest, res) => {
+  router.patch('/branding/settings', async (req: AuthedRequest, res) => {
     const schema = z.object({
       watermarkEnabled: z.boolean().optional(),
       watermarkPosition: z.enum(['top_left', 'top_right', 'bottom_left', 'bottom_right', 'center_subtle']).optional(),
@@ -2778,31 +2824,33 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid brand watermark configuration.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     if (parsed.data.logoAssetId) {
-      const exists = db
-        .prepare(`SELECT id FROM media_assets WHERE id = ? AND asset_type = 'brand_logo'`)
-        .get(parsed.data.logoAssetId);
+      const exists = await db.get(
+        `SELECT id FROM media_assets WHERE id = ? AND asset_type = 'brand_logo'`,
+        parsed.data.logoAssetId
+      );
       if (!exists) {
         res.status(404).json({ error: 'Selected brand logo asset was not found.' });
         return;
       }
     }
-    const updated = updateBrandWatermarkConfig(db, parsed.data);
-    recordAuditLog(req.user!.id, 'BRAND_WATERMARK_UPDATED', 'app_setting', 'brand', parsed.data);
+    const updated = await updateBrandWatermarkConfig(db, parsed.data);
+    await recordAuditLog(req.user!.id, 'BRAND_WATERMARK_UPDATED', 'app_setting', 'brand', parsed.data);
     res.json({ config: updated });
   });
 
-  router.delete('/branding/logo/:id', requireAdmin, (req: AuthedRequest, res) => {
+  router.delete('/branding/logo/:id', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid logo id.' });
       return;
     }
-    const db = getDb();
-    const row = db
-      .prepare(`SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'brand_logo'`)
-      .get(id) as { file_path: string } | undefined;
+    const db = getAppDb();
+    const row = await db.get<{ file_path: string }>(
+      `SELECT file_path FROM media_assets WHERE id = ? AND asset_type = 'brand_logo'`,
+      id
+    );
     if (!row) {
       res.status(404).json({ error: 'Brand logo not found.' });
       return;
@@ -2811,34 +2859,26 @@ export function createApiRouter(): Router {
     if (safePath && fs.existsSync(safePath)) {
       fs.unlinkSync(safePath);
     }
-    db.prepare(`DELETE FROM media_assets WHERE id = ? AND asset_type = 'brand_logo'`).run(id);
-    const current = getBrandWatermarkConfig(db);
+    await db.run(`DELETE FROM media_assets WHERE id = ? AND asset_type = 'brand_logo'`, id);
+    const current = await getBrandWatermarkConfig(db);
     if (current.logoAssetId === id) {
-      updateBrandWatermarkConfig(db, { logoAssetId: null });
+      await updateBrandWatermarkConfig(db, { logoAssetId: null });
     }
-    recordAuditLog(req.user!.id, 'BRAND_LOGO_DELETED', 'media_asset', String(id));
-    res.json({ ok: true, config: getBrandWatermarkConfig(db), logos: listBrandLogos(db) });
+    await recordAuditLog(req.user!.id, 'BRAND_LOGO_DELETED', 'media_asset', String(id));
+    res.json({ ok: true, config: await getBrandWatermarkConfig(db), logos: await listBrandLogos(db) });
   });
 
   // ---------------- DATA BANK (CENTRALIZED MEDIA GALLERY & CLEANUP) ----------------
-  router.get('/data-bank', (req, res) => {
+  router.get('/data-bank', async (req, res) => {
     const typeFilter = typeof req.query.type === 'string' ? req.query.type : 'all';
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const allowedVisualTypes = ['video_mp4', 'creative_png', 'brand_logo'];
 
-    const db = getDb();
+    const db = getAppDb();
     const targetTypes = allowedVisualTypes.includes(typeFilter) ? [typeFilter] : allowedVisualTypes;
     const placeholders = targetTypes.map(() => '?').join(', ');
 
-    const assetRows = db
-      .prepare(
-        `SELECT id, asset_type, title, file_path, file_hash, metadata, created_at
-         FROM media_assets
-         WHERE asset_type IN (${placeholders})
-         ORDER BY created_at DESC, id DESC
-         LIMIT 250`
-      )
-      .all(...targetTypes) as Array<{
+    const assetRows = await db.all<{
       id: number;
       asset_type: 'video_mp4' | 'creative_png' | 'brand_logo';
       title: string;
@@ -2846,28 +2886,31 @@ export function createApiRouter(): Router {
       file_hash: string;
       metadata: string;
       created_at: string;
-    }>;
+    }>(
+      `SELECT id, asset_type, title, file_path, file_hash, metadata, created_at
+       FROM media_assets
+       WHERE asset_type IN (${placeholders})
+       ORDER BY created_at DESC, id DESC
+       LIMIT 250`,
+      ...targetTypes
+    );
 
-    const queueStatsRows = db
-      .prepare(
-        `SELECT job_id,
-                COUNT(*) as total_count,
-                SUM(CASE WHEN status = 'PUBLISHED' THEN 1 ELSE 0 END) as published_count
-         FROM social_publish_queue
-         GROUP BY job_id`
-      )
-      .all() as Array<{ job_id: string; total_count: number; published_count: number }>;
+    const queueStatsRows = await db.all<{ job_id: string; total_count: number; published_count: number }>(
+      `SELECT job_id,
+              COUNT(*) as total_count,
+              SUM(CASE WHEN status = 'PUBLISHED' THEN 1 ELSE 0 END) as published_count
+       FROM social_publish_queue
+       GROUP BY job_id`
+    );
     const queueMap = new Map(queueStatsRows.map((r) => [r.job_id, r]));
 
-    const countsRows = db
-      .prepare(
-        `SELECT asset_type, COUNT(*) as c
-         FROM media_assets
-         WHERE asset_type IN ('video_mp4', 'creative_png', 'brand_logo')
-         GROUP BY asset_type`
-      )
-      .all() as Array<{ asset_type: string; c: number }>;
-    const countMap = new Map(countsRows.map((r) => [r.asset_type, r.c]));
+    const countsRows = await db.all<{ asset_type: string; c: number }>(
+      `SELECT asset_type, COUNT(*) as c
+       FROM media_assets
+       WHERE asset_type IN ('video_mp4', 'creative_png', 'brand_logo')
+       GROUP BY asset_type`
+    );
+    const countMap = new Map(countsRows.map((r) => [r.asset_type, Number(r.c ?? 0)]));
 
     const items = assetRows
       .map((row) => {
@@ -2932,8 +2975,8 @@ export function createApiRouter(): Router {
           height,
           durationSec,
           sizeBytes,
-          socialQueueCount: qStat?.total_count || 0,
-          socialPublishedCount: qStat?.published_count || 0,
+          socialQueueCount: Number(qStat?.total_count ?? 0),
+          socialPublishedCount: Number(qStat?.published_count ?? 0),
           validation,
         };
       })
@@ -2968,16 +3011,17 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.delete('/data-bank/:id', requireAdmin, (req: AuthedRequest, res) => {
+  router.delete('/data-bank/:id', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid media asset id.' });
       return;
     }
-    const db = getDb();
-    const row = db
-      .prepare(`SELECT id, asset_type, file_path FROM media_assets WHERE id = ?`)
-      .get(id) as { id: number; asset_type: string; file_path: string } | undefined;
+    const db = getAppDb();
+    const row = await db.get<{ id: number; asset_type: string; file_path: string }>(
+      `SELECT id, asset_type, file_path FROM media_assets WHERE id = ?`,
+      id
+    );
     if (!row) {
       res.status(404).json({ error: 'Media asset not found in Data Bank.' });
       return;
@@ -2986,14 +3030,14 @@ export function createApiRouter(): Router {
     if (safePath && fs.existsSync(safePath)) {
       fs.unlinkSync(safePath);
     }
-    db.prepare(`DELETE FROM media_assets WHERE id = ?`).run(id);
+    await db.run(`DELETE FROM media_assets WHERE id = ?`, id);
     if (row.asset_type === 'brand_logo') {
-      const current = getBrandWatermarkConfig(db);
+      const current = await getBrandWatermarkConfig(db);
       if (current.logoAssetId === id) {
-        updateBrandWatermarkConfig(db, { logoAssetId: null });
+        await updateBrandWatermarkConfig(db, { logoAssetId: null });
       }
     }
-    recordAuditLog(req.user!.id, 'DATA_BANK_ASSET_DELETED', 'media_asset', String(id), { assetType: row.asset_type });
+    await recordAuditLog(req.user!.id, 'DATA_BANK_ASSET_DELETED', 'media_asset', String(id), { assetType: row.asset_type });
     res.json({ ok: true, id });
   });
 
@@ -3039,8 +3083,8 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const db = getDb();
-    const designPrefs = getResolvedDesignPreferences(db);
+    const db = getAppDb();
+    const designPrefs = await getResolvedDesignPreferences(db);
     const resolvedTemplate = resolveVideoTemplate(
       parsed.data.templateId || parsed.data.themeName || resolveDefaultTemplateForFormat(designPrefs, parsed.data.videoFormat)
     );
@@ -3053,7 +3097,7 @@ export function createApiRouter(): Router {
       frameStyle: parsed.data.frameStyle as FrameStyleId | undefined,
       voiceProvider: parsed.data.voiceProvider as VoiceProviderId,
     });
-    recordAuditLog(req.user!.id, 'SYSTEM_DIAGNOSTIC_RUN', 'diagnostics', 'suite', {
+    await recordAuditLog(req.user!.id, 'SYSTEM_DIAGNOSTIC_RUN', 'diagnostics', 'suite', {
       overallOk: report.overallOk,
       testsCount: report.results.length,
     });
@@ -3065,10 +3109,10 @@ export function createApiRouter(): Router {
     res.json({ themes: CAROUSEL_THEMES });
   });
 
-  router.get('/carousels', (req, res) => {
-    const db = getDb();
+  router.get('/carousels', async (req, res) => {
+    const db = getAppDb();
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
-    res.json({ items: listCarouselDecks(db, limit) });
+    res.json({ items: await listCarouselDecks(db, limit) });
   });
 
   router.post('/carousels/generate', async (req: AuthedRequest, res) => {
@@ -3088,8 +3132,8 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid carousel configuration.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
-    const loc = getLocationById(db, parsed.data.locationId);
+    const db = getAppDb();
+    const loc = await getLocationById(db, parsed.data.locationId);
     const dateStr = parsed.data.date || getTodayInTimezone(loc.timezone);
     try {
       const deck = await generateCarouselOrImageDeck(db, {
@@ -3101,7 +3145,7 @@ export function createApiRouter(): Router {
         format: parsed.data.format as CarouselFormatId,
         themeId: parsed.data.themeId as CarouselThemeId,
       });
-      recordAuditLog(req.user!.id, 'CAROUSEL_GENERATED', 'image_carousels', String(deck.id), {
+      await recordAuditLog(req.user!.id, 'CAROUSEL_GENERATED', 'image_carousels', String(deck.id), {
         mediaType: deck.mediaType,
         contentType: deck.contentType,
         language: deck.language,
@@ -3130,8 +3174,8 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid carousel batch configuration.' });
       return;
     }
-    const db = getDb();
-    const loc = getLocationById(db, parsed.data.locationId);
+    const db = getAppDb();
+    const loc = await getLocationById(db, parsed.data.locationId);
     const dateStr = parsed.data.date || getTodayInTimezone(loc.timezone);
     const decks = await generateDailyCarouselBatch(db, {
       ...parsed.data,
@@ -3143,21 +3187,21 @@ export function createApiRouter(): Router {
     let queuedCount = 0;
     if (parsed.data.autoQueueMatching) {
       for (const deck of decks) {
-        const q = queueDeckToMatchingAccounts(db, { deckId: deck.id, dateIst: dateStr });
+        const q = await queueDeckToMatchingAccounts(db, { deckId: deck.id, dateIst: dateStr });
         queuedCount += q.scheduledCount;
       }
     }
     res.status(201).json({ decksCount: decks.length, queuedCount, decks });
   });
 
-  router.get('/carousels/:deckKey/slide/:slideIndex', (req, res) => {
+  router.get('/carousels/:deckKey/slide/:slideIndex', async (req, res) => {
     const slideIndex = Number(req.params.slideIndex);
     if (!Number.isInteger(slideIndex) || slideIndex < 1) {
       res.status(400).json({ error: 'Invalid slide index.' });
       return;
     }
-    const db = getDb();
-    const safePath = getCarouselSlidePath(db, req.params.deckKey, slideIndex);
+    const db = getAppDb();
+    const safePath = await getCarouselSlidePath(db, req.params.deckKey, slideIndex);
     if (!safePath) {
       res.status(404).json({ error: 'Slide PNG not found.' });
       return;
@@ -3165,7 +3209,7 @@ export function createApiRouter(): Router {
     res.sendFile(safePath);
   });
 
-  router.post('/carousels/:id/approval', (req: AuthedRequest, res) => {
+  router.post('/carousels/:id/approval', async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({ approvalStatus: z.enum(['pending_review', 'approved', 'rejected']) });
     const parsed = schema.safeParse(req.body || {});
@@ -3173,24 +3217,24 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid approval status.' });
       return;
     }
-    const db = getDb();
-    db.prepare(`UPDATE image_carousels SET approval_status = ? WHERE id = ?`).run(parsed.data.approvalStatus, id);
+    const db = getAppDb();
+    await db.run(`UPDATE image_carousels SET approval_status = ? WHERE id = ?`, parsed.data.approvalStatus, id);
     res.json({ ok: true, id, approvalStatus: parsed.data.approvalStatus });
   });
 
-  router.delete('/carousels/:id', requireAdmin, (req, res) => {
+  router.delete('/carousels/:id', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
-    const db = getDb();
-    db.prepare(`DELETE FROM image_carousels WHERE id = ?`).run(id);
+    const db = getAppDb();
+    await db.run(`DELETE FROM image_carousels WHERE id = ?`, id);
     res.json({ ok: true });
   });
 
   // ---------------- KNOWLEDGE LIBRARY (CURATED, ZERO AI) ----------------
-  router.get('/knowledge', (_req, res) => {
-    const db = getDb();
-    const rows = db.prepare(`SELECT * FROM knowledge_entries ORDER BY topic_category ASC, language ASC, id ASC`).all() as Array<
-      Record<string, unknown> & { slides_json: string; hashtags_json: string }
-    >;
+  router.get('/knowledge', async (_req, res) => {
+    const db = getAppDb();
+    const rows = await db.all<Record<string, unknown> & { slides_json: string; hashtags_json: string }>(
+      `SELECT * FROM knowledge_entries ORDER BY topic_category ASC, language ASC, id ASC`
+    );
     res.json({
       entries: rows.map((r) => ({
         ...r,
@@ -3200,7 +3244,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/knowledge', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/knowledge', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       entryKey: z.string().min(3).max(80),
       topicCategory: z.enum(['panchang', 'nakshatra', 'planets', 'houses', 'yoga', 'muhurat', 'remedy', 'numerology']),
@@ -3226,9 +3270,9 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid knowledge entry.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const d = parsed.data;
-    db.prepare(
+    await db.run(
       `INSERT INTO knowledge_entries (entry_key, topic_category, language, title, subtitle, slides_json, caption, hashtags_json, is_active)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
        ON CONFLICT(entry_key) DO UPDATE SET
@@ -3238,20 +3282,29 @@ export function createApiRouter(): Router {
          subtitle = excluded.subtitle,
          slides_json = excluded.slides_json,
          caption = excluded.caption,
-         hashtags_json = excluded.hashtags_json`
-    ).run(d.entryKey.trim(), d.topicCategory, d.language, d.title.trim(), d.subtitle.trim(), JSON.stringify(d.slides), d.caption.trim(), JSON.stringify(d.hashtags));
+         hashtags_json = excluded.hashtags_json`,
+      d.entryKey.trim(),
+      d.topicCategory,
+      d.language,
+      d.title.trim(),
+      d.subtitle.trim(),
+      JSON.stringify(d.slides),
+      d.caption.trim(),
+      JSON.stringify(d.hashtags)
+    );
     res.status(201).json({ ok: true, entryKey: d.entryKey });
   });
 
   // ---------------- PER-BRAND ISOLATED STUDIO & ASSETS ----------------
-  router.get('/social/brand-groups/:id/studio', (req, res) => {
+  router.get('/social/brand-groups/:id/studio', async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid Brand ID.' });
       return;
     }
-    const db = getDb();
-    const brandGroup = listBrandGroups(db).find((g) => g.id === id);
+    const db = getAppDb();
+    const groups = await listBrandGroups(db);
+    const brandGroup = groups.find((g) => g.id === id);
     if (!brandGroup) {
       res.status(404).json({ error: 'Brand not found.' });
       return;
@@ -3275,7 +3328,15 @@ export function createApiRouter(): Router {
       },
     }));
     const tplMap = new Map(baseTemplates.map((t) => [t.id, t]));
-    const designs = listBrandDesigns(db, id).map((d) => {
+    const [rawDesigns, allProfiles, autoCfg, identity, readiness, hooks] = await Promise.all([
+      listBrandDesigns(db, id),
+      listSocialProfiles(db),
+      getAutopilotConfig(db),
+      getBrandIdentityForGroup(db, id),
+      getBrandReadinessSummary(db, id),
+      listBrandHooks(db, id, { limit: 2500 }),
+    ]);
+    const designs = rawDesigns.map((d) => {
       const base = tplMap.get(d.templateId as VideoTemplateId);
       const fallbackTpl = resolveVideoTemplate(d.templateId as VideoTemplateId);
       return {
@@ -3293,14 +3354,13 @@ export function createApiRouter(): Router {
         },
       };
     });
-    const linkedProfiles = listSocialProfiles(db).filter((p) => p.brandGroupId === id);
-    const autoCfg = getAutopilotConfig(db);
+    const linkedProfiles = allProfiles.filter((p) => p.brandGroupId === id);
     res.json({
       brandGroup,
-      identity: getBrandIdentityForGroup(db, id),
-      readiness: getBrandReadinessSummary(db, id),
+      identity,
+      readiness,
       designs,
-      hooks: listBrandHooks(db, id, { limit: 2500 }),
+      hooks,
       baseTemplates,
       linkedProfiles,
       autopilotSummary: {
@@ -3338,7 +3398,7 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const result = await runBrandTestGeneration(getDb(), id, {
+      const result = await runBrandTestGeneration(getAppDb(), id, {
         ...parsed.data,
         userId: req.user?.id,
       });
@@ -3349,7 +3409,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/social/brand-groups/:id/designs', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/brand-groups/:id/designs', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
       templateId: z.string().min(1),
@@ -3361,15 +3421,15 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const db = getDb();
-      const design = addBrandDesign(db, id, parsed.data);
-      res.status(201).json({ design, readiness: getBrandReadinessSummary(db, id) });
+      const db = getAppDb();
+      const design = await addBrandDesign(db, id, parsed.data);
+      res.status(201).json({ design, readiness: await getBrandReadinessSummary(db, id) });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Could not add brand design.' });
     }
   });
 
-  router.post('/social/brand-groups/:id/designs/import-pack', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/brand-groups/:id/designs/import-pack', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
       preset: z.enum(['all372', 'expansion300', 'all72', 'light36', 'dark36', 'lord']),
@@ -3381,24 +3441,24 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const db = getDb();
-      const result = importBrandDesignPack(db, id, parsed.data.preset, parsed.data.lordKey as KeptLordKey | 'all' | undefined);
-      recordAuditLog(req.user!.id, 'BRAND_DESIGN_PACK_IMPORTED', 'brand_designs', String(id), {
+      const db = getAppDb();
+      const result = await importBrandDesignPack(db, id, parsed.data.preset, parsed.data.lordKey as KeptLordKey | 'all' | undefined);
+      await recordAuditLog(req.user!.id, 'BRAND_DESIGN_PACK_IMPORTED', 'brand_designs', String(id), {
         preset: parsed.data.preset,
         added: result.added,
       });
       res.json({
         ok: true,
         ...result,
-        designs: listBrandDesigns(db, id),
-        readiness: getBrandReadinessSummary(db, id),
+        designs: await listBrandDesigns(db, id),
+        readiness: await getBrandReadinessSummary(db, id),
       });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Brand not found.' });
     }
   });
 
-  router.patch('/social/brand-groups/:id/designs/:designKey', requireAdmin, (req: AuthedRequest, res) => {
+  router.patch('/social/brand-groups/:id/designs/:designKey', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const designKey = decodeURIComponent(req.params.designKey);
     const schema = z.object({
@@ -3411,31 +3471,31 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const db = getDb();
-      const design = updateBrandDesign(db, id, designKey, parsed.data);
-      res.json({ design, readiness: getBrandReadinessSummary(db, id) });
+      const db = getAppDb();
+      const design = await updateBrandDesign(db, id, designKey, parsed.data);
+      res.json({ design, readiness: await getBrandReadinessSummary(db, id) });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Brand design not found.' });
     }
   });
 
-  router.delete('/social/brand-groups/:id/designs', requireAdmin, (req: AuthedRequest, res) => {
+  router.delete('/social/brand-groups/:id/designs', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
-    const db = getDb();
-    const removed = clearBrandDesigns(db, id);
-    recordAuditLog(req.user!.id, 'BRAND_DESIGNS_CLEARED', 'brand_designs', String(id), { removed });
-    res.json({ ok: true, removed, readiness: getBrandReadinessSummary(db, id) });
+    const db = getAppDb();
+    const removed = await clearBrandDesigns(db, id);
+    await recordAuditLog(req.user!.id, 'BRAND_DESIGNS_CLEARED', 'brand_designs', String(id), { removed });
+    res.json({ ok: true, removed, readiness: await getBrandReadinessSummary(db, id) });
   });
 
-  router.delete('/social/brand-groups/:id/designs/:designKey', requireAdmin, (req: AuthedRequest, res) => {
+  router.delete('/social/brand-groups/:id/designs/:designKey', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const designKey = decodeURIComponent(req.params.designKey);
-    const db = getDb();
-    deleteBrandDesign(db, id, designKey);
-    res.json({ ok: true, readiness: getBrandReadinessSummary(db, id) });
+    const db = getAppDb();
+    await deleteBrandDesign(db, id, designKey);
+    res.json({ ok: true, readiness: await getBrandReadinessSummary(db, id) });
   });
 
-  router.get('/social/brand-groups/:id/hooks', (req, res) => {
+  router.get('/social/brand-groups/:id/hooks', async (req, res) => {
     const id = Number(req.params.id);
     const lang = req.query.language === 'hi' || req.query.language === 'en' ? req.query.language : undefined;
     const category =
@@ -3447,14 +3507,14 @@ export function createApiRouter(): Router {
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
     const rawLimit = Number(req.query.limit);
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(5000, Math.floor(rawLimit)) : 2500;
-    const db = getDb();
+    const db = getAppDb();
     res.json({
-      hooks: listBrandHooks(db, id, { language: lang, category, search, limit }),
-      readiness: getBrandReadinessSummary(db, id),
+      hooks: await listBrandHooks(db, id, { language: lang, category, search, limit }),
+      readiness: await getBrandReadinessSummary(db, id),
     });
   });
 
-  router.post('/social/brand-groups/:id/hooks', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/brand-groups/:id/hooks', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
       text: z.string().min(6).max(600),
@@ -3469,15 +3529,15 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const db = getDb();
-      const hook = createBrandHook(db, id, parsed.data);
-      res.status(201).json({ hook, readiness: getBrandReadinessSummary(db, id) });
+      const db = getAppDb();
+      const hook = await createBrandHook(db, id, parsed.data);
+      res.status(201).json({ hook, readiness: await getBrandReadinessSummary(db, id) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Could not create brand hook.' });
     }
   });
 
-  router.post('/social/brand-groups/:id/hooks/import-starter', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/brand-groups/:id/hooks/import-starter', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
       pack: z.enum(['rashifal', 'panchang', 'numerology', 'both', 'rashifal_3rashi', 'opening_hooks', 'all_starters']),
@@ -3488,24 +3548,24 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const db = getDb();
-      const result = importStarterHooksForBrand(db, id, parsed.data.pack);
-      recordAuditLog(req.user!.id, 'BRAND_STARTER_HOOKS_IMPORTED', 'phrases', String(id), {
+      const db = getAppDb();
+      const result = await importStarterHooksForBrand(db, id, parsed.data.pack);
+      await recordAuditLog(req.user!.id, 'BRAND_STARTER_HOOKS_IMPORTED', 'phrases', String(id), {
         pack: parsed.data.pack,
         added: result.added,
       });
       res.json({
         ok: true,
         ...result,
-        hooks: listBrandHooks(db, id, { limit: 600 }),
-        readiness: getBrandReadinessSummary(db, id),
+        hooks: await listBrandHooks(db, id, { limit: 600 }),
+        readiness: await getBrandReadinessSummary(db, id),
       });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Brand not found.' });
     }
   });
 
-  router.post('/social/brand-groups/:id/hooks/bulk', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/brand-groups/:id/hooks/bulk', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
       lines: z.array(z.string().min(1).max(600)).min(1).max(500),
@@ -3520,21 +3580,21 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const db = getDb();
-      const result = bulkImportBrandHooks(db, id, parsed.data);
-      recordAuditLog(req.user!.id, 'BRAND_HOOKS_BULK_IMPORTED', 'phrases', String(id), result);
+      const db = getAppDb();
+      const result = await bulkImportBrandHooks(db, id, parsed.data);
+      await recordAuditLog(req.user!.id, 'BRAND_HOOKS_BULK_IMPORTED', 'phrases', String(id), result);
       res.json({
         ok: true,
         ...result,
-        hooks: listBrandHooks(db, id, { limit: 600 }),
-        readiness: getBrandReadinessSummary(db, id),
+        hooks: await listBrandHooks(db, id, { limit: 600 }),
+        readiness: await getBrandReadinessSummary(db, id),
       });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Brand not found.' });
     }
   });
 
-  router.patch('/social/brand-groups/:id/hooks/:hookId', requireAdmin, (req: AuthedRequest, res) => {
+  router.patch('/social/brand-groups/:id/hooks/:hookId', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const hookId = Number(req.params.hookId);
     const schema = z.object({
@@ -3547,37 +3607,37 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const db = getDb();
-      const hook = updateBrandHook(db, id, hookId, parsed.data);
-      res.json({ hook, readiness: getBrandReadinessSummary(db, id) });
+      const db = getAppDb();
+      const hook = await updateBrandHook(db, id, hookId, parsed.data);
+      res.json({ hook, readiness: await getBrandReadinessSummary(db, id) });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Brand hook not found.' });
     }
   });
 
-  router.delete('/social/brand-groups/:id/hooks', requireAdmin, (req: AuthedRequest, res) => {
+  router.delete('/social/brand-groups/:id/hooks', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
-    const db = getDb();
-    const removed = clearBrandHooks(db, id);
-    recordAuditLog(req.user!.id, 'BRAND_HOOKS_CLEARED', 'phrases', String(id), { removed });
-    res.json({ ok: true, removed, readiness: getBrandReadinessSummary(db, id) });
+    const db = getAppDb();
+    const removed = await clearBrandHooks(db, id);
+    await recordAuditLog(req.user!.id, 'BRAND_HOOKS_CLEARED', 'phrases', String(id), { removed });
+    res.json({ ok: true, removed, readiness: await getBrandReadinessSummary(db, id) });
   });
 
-  router.delete('/social/brand-groups/:id/hooks/:hookId', requireAdmin, (req: AuthedRequest, res) => {
+  router.delete('/social/brand-groups/:id/hooks/:hookId', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const hookId = Number(req.params.hookId);
-    const db = getDb();
-    deleteBrandHook(db, id, hookId);
-    res.json({ ok: true, readiness: getBrandReadinessSummary(db, id) });
+    const db = getAppDb();
+    await deleteBrandHook(db, id, hookId);
+    res.json({ ok: true, readiness: await getBrandReadinessSummary(db, id) });
   });
 
   // ---------------- BRAND SETS (MAIN IDs: dashamargrashifal, etc.) ----------------
-  router.get('/social/brand-groups', (_req, res) => {
-    const db = getDb();
-    res.json({ brandGroups: listBrandGroups(db) });
+  router.get('/social/brand-groups', async (_req, res) => {
+    const db = getAppDb();
+    res.json({ brandGroups: await listBrandGroups(db) });
   });
 
-  router.post('/social/brand-groups', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/brand-groups', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().min(1).max(80),
       languageScope: z.enum(['hi', 'en', 'common']).default('hi'),
@@ -3615,8 +3675,8 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const brandGroup = upsertBrandGroup(getDb(), parsed.data);
-      recordAuditLog(req.user!.id, 'BRAND_GROUP_CREATED', 'brand_groups', String(brandGroup.id), {
+      const brandGroup = await upsertBrandGroup(getAppDb(), parsed.data);
+      await recordAuditLog(req.user!.id, 'BRAND_GROUP_CREATED', 'brand_groups', String(brandGroup.id), {
         name: brandGroup.name,
         handleLabel: brandGroup.handleLabel,
       });
@@ -3626,7 +3686,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.put('/social/brand-groups/:id', requireAdmin, (req: AuthedRequest, res) => {
+  router.put('/social/brand-groups/:id', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
       name: z.string().min(1).max(80),
@@ -3660,14 +3720,14 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const brandGroup = upsertBrandGroup(getDb(), { ...parsed.data, id });
+      const brandGroup = await upsertBrandGroup(getAppDb(), { ...parsed.data, id });
       res.json({ brandGroup });
     } catch (err) {
       res.status(409).json({ error: err instanceof Error ? err.message : 'Could not update Brand.' });
     }
   });
 
-  router.patch('/social/brand-groups/:id/controls', requireAdmin, (req: AuthedRequest, res) => {
+  router.patch('/social/brand-groups/:id/controls', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
       autoGenerateEnabled: z.boolean().optional(),
@@ -3681,11 +3741,11 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const db = getDb();
-      const brandGroup = setBrandGroupControls(db, id, parsed.data);
+      const db = getAppDb();
+      const brandGroup = await setBrandGroupControls(db, id, parsed.data);
       let cancelledRenders = 0;
       if (parsed.data.cancelPendingRenders || parsed.data.autoGenerateEnabled === false || parsed.data.pauseAll === true) {
-        cancelledRenders = cancelBrandBatchJobs(db, id).cancelledCount;
+        cancelledRenders = (await cancelBrandBatchJobs(db, id)).cancelledCount;
       }
       res.json({ brandGroup, cancelledRenders });
     } catch (err) {
@@ -3693,10 +3753,10 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.delete('/social/brand-groups/:id', requireAdmin, (req: AuthedRequest, res) => {
+  router.delete('/social/brand-groups/:id', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
-    deleteBrandGroup(getDb(), id);
-    recordAuditLog(req.user!.id, 'BRAND_GROUP_DELETED', 'brand_groups', String(id), {});
+    await deleteBrandGroup(getAppDb(), id);
+    await recordAuditLog(req.user!.id, 'BRAND_GROUP_DELETED', 'brand_groups', String(id), {});
     res.json({ ok: true });
   });
 
@@ -3707,7 +3767,7 @@ export function createApiRouter(): Router {
       return;
     }
     const forceDryRun = typeof req.body?.forceDryRun === 'boolean' ? req.body.forceDryRun : undefined;
-    const out = await runDailyAutopilotGeneration(getDb(), {
+    const out = await runDailyAutopilotGeneration(getAppDb(), {
       brandGroupId: id,
       forceDryRun,
       manualTrigger: true,
@@ -3716,16 +3776,21 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- UNLIMITED MULTI-ACCOUNT SOCIAL PROFILES ----------------
-  router.get('/social/profiles', (_req, res) => {
-    const db = getDb();
+  router.get('/social/profiles', async (_req, res) => {
+    const db = getAppDb();
+    const [profiles, brandGroups, youtubeQuota] = await Promise.all([
+      listSocialProfiles(db),
+      listBrandGroups(db),
+      getYouTubeDailyQuotaStatus(db),
+    ]);
     res.json({
-      profiles: listSocialProfiles(db),
-      brandGroups: listBrandGroups(db),
-      youtubeQuota: getYouTubeDailyQuotaStatus(db),
+      profiles,
+      brandGroups,
+      youtubeQuota,
     });
   });
 
-  router.post('/social/profiles', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/profiles', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       platform: z.enum(['youtube', 'instagram', 'facebook', 'twitter']),
       accountLabel: z.string().min(2).max(80),
@@ -3757,16 +3822,16 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid social account profile.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
-    const profile = upsertSocialProfile(db, parsed.data);
-    recordAuditLog(req.user!.id, 'SOCIAL_PROFILE_CREATED', 'social_account_profiles', String(profile.id), {
+    const db = getAppDb();
+    const profile = await upsertSocialProfile(db, parsed.data);
+    await recordAuditLog(req.user!.id, 'SOCIAL_PROFILE_CREATED', 'social_account_profiles', String(profile.id), {
       platform: profile.platform,
       languageScope: profile.languageScope,
     });
     res.status(201).json({ profile });
   });
 
-  router.post('/social/profiles/bulk', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/profiles/bulk', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       action: z.enum(['enable', 'pause', 'reset_health', 'set_cap', 'set_gap']),
       platform: z.enum(['youtube', 'instagram', 'facebook', 'twitter']).optional(),
@@ -3778,8 +3843,8 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid bulk action request.', details: parsed.error.flatten() });
       return;
     }
-    const result = bulkUpdateSocialProfiles(getDb(), parsed.data);
-    recordAuditLog(req.user!.id, 'SOCIAL_PROFILES_BULK_UPDATED', 'social_account_profiles', parsed.data.platform || 'all', {
+    const result = await bulkUpdateSocialProfiles(getAppDb(), parsed.data);
+    await recordAuditLog(req.user!.id, 'SOCIAL_PROFILES_BULK_UPDATED', 'social_account_profiles', parsed.data.platform || 'all', {
       action: parsed.data.action,
       value: parsed.data.value,
       updatedCount: result.updatedCount,
@@ -3787,7 +3852,7 @@ export function createApiRouter(): Router {
     res.json(result);
   });
 
-  router.put('/social/profiles/:id', requireAdmin, (req: AuthedRequest, res) => {
+  router.put('/social/profiles/:id', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
       platform: z.enum(['youtube', 'instagram', 'facebook', 'twitter']),
@@ -3820,45 +3885,45 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid profile update.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     try {
-      const profile = upsertSocialProfile(db, { ...parsed.data, id });
+      const profile = await upsertSocialProfile(db, { ...parsed.data, id });
       res.json({ profile });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Profile not found.' });
     }
   });
 
-  router.delete('/social/profiles/:id', requireAdmin, (req, res) => {
+  router.delete('/social/profiles/:id', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
-    deleteSocialProfile(getDb(), id);
+    await deleteSocialProfile(getAppDb(), id);
     res.json({ ok: true });
   });
 
   router.post('/social/profiles/:id/test', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
-    const out = await verifySocialProfileConnection(getDb(), id);
+    const out = await verifySocialProfileConnection(getAppDb(), id);
     res.json(out);
   });
 
-  router.post('/social/profiles/:id/reset-health', requireAdmin, (req, res) => {
+  router.post('/social/profiles/:id/reset-health', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
-    resetSocialProfileHealth(getDb(), id);
+    await resetSocialProfileHealth(getAppDb(), id);
     res.json({ ok: true });
   });
 
-  router.post('/social/profiles/:id/clear-policy-lock', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/social/profiles/:id/clear-policy-lock', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid profile ID.' });
       return;
     }
-    clearSocialProfilePolicyLock(getDb(), id);
-    recordAuditLog(req.user!.id, 'SOCIAL_PROFILE_POLICY_LOCK_CLEARED', 'social_account_profiles', String(id), {});
+    await clearSocialProfilePolicyLock(getAppDb(), id);
+    await recordAuditLog(req.user!.id, 'SOCIAL_PROFILE_POLICY_LOCK_CLEARED', 'social_account_profiles', String(id), {});
     res.json({ ok: true });
   });
 
-  router.post('/social/queue/deck', requireAdmin, (req, res) => {
+  router.post('/social/queue/deck', requireAdmin, async (req, res) => {
     const schema = z.object({
       deckId: z.number().int().positive(),
       accountIds: z.array(z.number().int().positive()).optional(),
@@ -3870,11 +3935,11 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid queue request.' });
       return;
     }
-    const out = queueDeckToMatchingAccounts(getDb(), parsed.data);
+    const out = await queueDeckToMatchingAccounts(getAppDb(), parsed.data);
     res.json(out);
   });
 
-  router.post('/social/queue/:id/approval', requireAdmin, (req, res) => {
+  router.post('/social/queue/:id/approval', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
     const schema = z.object({ approvalStatus: z.enum(['pending_review', 'approved', 'rejected']) });
     const parsed = schema.safeParse(req.body || {});
@@ -3882,25 +3947,26 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid approval status.' });
       return;
     }
-    const db = getDb();
-    db.prepare(`UPDATE social_publish_queue SET approval_status = ? WHERE id = ?`).run(parsed.data.approvalStatus, id);
+    const db = getAppDb();
+    await db.run(`UPDATE social_publish_queue SET approval_status = ? WHERE id = ?`, parsed.data.approvalStatus, id);
     res.json({ ok: true, id, approvalStatus: parsed.data.approvalStatus });
   });
 
-  router.post('/social/queue/bulk-approve', requireAdmin, (req, res) => {
-    const db = getDb();
-    const info = db
-      .prepare(`UPDATE social_publish_queue SET approval_status = 'approved' WHERE status = 'SCHEDULED' AND approval_status = 'pending_review'`)
-      .run();
+  router.post('/social/queue/bulk-approve', requireAdmin, async (_req, res) => {
+    const db = getAppDb();
+    const info = await db.run(
+      `UPDATE social_publish_queue SET approval_status = 'approved' WHERE status = 'SCHEDULED' AND approval_status = 'pending_review'`
+    );
     res.json({ ok: true, approvedCount: info.changes });
   });
 
   // ---------------- AUTO-PILOT CONTROLS, CALENDAR, LOGS & EPHEMERIS ----------------
-  router.get('/autopilot/config', (_req, res) => {
-    const db = getDb();
+  router.get('/autopilot/config', async (_req, res) => {
+    const db = getAppDb();
+    const [cfg, youtubeQuota] = await Promise.all([getAutopilotConfig(db), getYouTubeDailyQuotaStatus(db)]);
     res.json({
-      config: getAutopilotConfig(db),
-      youtubeQuota: getYouTubeDailyQuotaStatus(db),
+      config: cfg,
+      youtubeQuota,
       ephemeris: getEphemerisBackendStatus(),
       encryptionKeyEphemeral: config.socialEncryptionKeyIsEphemeral,
       publicAppUrlConfigured: Boolean(config.appUrl && config.appUrl.startsWith('https://')),
@@ -3908,7 +3974,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.patch('/autopilot/config', requireAdmin, (req: AuthedRequest, res) => {
+  router.patch('/autopilot/config', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       enabled: z.boolean().optional(),
       emergencyStop: z.boolean().optional(),
@@ -3940,34 +4006,41 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid autopilot configuration.' });
       return;
     }
+    const db = getAppDb();
+    const currentCfg = parsed.data.templateRotation ? await getAutopilotConfig(db) : null;
     const patchPayload = {
       ...parsed.data,
       templateRotation: parsed.data.templateRotation
         ? normalizeTemplateRotationConfig({
-            ...getAutopilotConfig(getDb()).templateRotation,
+            ...currentCfg!.templateRotation,
             ...parsed.data.templateRotation,
           })
         : undefined,
     };
-    const next = saveAutopilotConfig(getDb(), patchPayload);
+    const next = await saveAutopilotConfig(db, patchPayload);
     if (parsed.data.ttsMode) {
       config.ttsMode = next.ttsMode;
     }
-    recordAuditLog(req.user!.id, 'AUTOPILOT_CONFIG_UPDATED', 'app_settings', 'autopilot', parsed.data);
+    await recordAuditLog(req.user!.id, 'AUTOPILOT_CONFIG_UPDATED', 'app_settings', 'autopilot', parsed.data);
     res.json({ config: next, ttsModeEnv: config.ttsMode });
   });
 
-  router.post('/autopilot/emergency-stop', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/autopilot/emergency-stop', requireAdmin, async (req: AuthedRequest, res) => {
     const active = Boolean(req.body?.active ?? true);
-    const next = saveAutopilotConfig(getDb(), { emergencyStop: active, enabled: active ? false : getAutopilotConfig(getDb()).enabled });
-    recordAuditLog(req.user!.id, active ? 'EMERGENCY_STOP_ON' : 'EMERGENCY_STOP_OFF', 'autopilot', 'global', { active });
+    const db = getAppDb();
+    const currentCfg = await getAutopilotConfig(db);
+    const next = await saveAutopilotConfig(db, {
+      emergencyStop: active,
+      enabled: active ? false : currentCfg.enabled,
+    });
+    await recordAuditLog(req.user!.id, active ? 'EMERGENCY_STOP_ON' : 'EMERGENCY_STOP_OFF', 'autopilot', 'global', { active });
     res.json({ config: next });
   });
 
   router.post('/autopilot/run-now', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({ dateIst: z.string().optional(), forceDryRun: z.boolean().optional(), brandGroupId: z.number().int().positive().optional() });
     const parsed = schema.safeParse(req.body || {});
-    const out = await runDailyAutopilotGeneration(getDb(), {
+    const out = await runDailyAutopilotGeneration(getAppDb(), {
       dateIst: parsed.success ? parsed.data.dateIst : undefined,
       forceDryRun: parsed.success ? parsed.data.forceDryRun : undefined,
       brandGroupId: parsed.success ? parsed.data.brandGroupId : undefined,
@@ -3978,25 +4051,25 @@ export function createApiRouter(): Router {
 
   router.post('/autopilot/process-queue', requireAdmin, async (req, res) => {
     const ignoreWindow = Boolean(req.body?.ignoreWindowForManualTest);
-    const out = await processAutopilotQueue(getDb(), { limit: 10, ignoreWindowForManualTest: ignoreWindow });
+    const out = await processAutopilotQueue(getAppDb(), { limit: 10, ignoreWindowForManualTest: ignoreWindow });
     res.json(out);
   });
 
-  router.get('/autopilot/logs', (req, res) => {
+  router.get('/autopilot/logs', async (req, res) => {
     const limit = Math.min(300, Math.max(10, Number(req.query.limit) || 100));
-    res.json({ logs: listAutomationLogs(getDb(), limit) });
+    res.json({ logs: await listAutomationLogs(getAppDb(), limit) });
   });
 
-  router.get('/autopilot/runs', (_req, res) => {
-    res.json({ runs: listAutomationRuns(getDb(), 30) });
+  router.get('/autopilot/runs', async (_req, res) => {
+    res.json({ runs: await listAutomationRuns(getAppDb(), 30) });
   });
 
-  router.get('/autopilot/calendar', (_req, res) => {
-    res.json({ items: getPublishingCalendarOverview(getDb()) });
+  router.get('/autopilot/calendar', async (_req, res) => {
+    res.json({ items: await getPublishingCalendarOverview(getAppDb()) });
   });
 
-  router.get('/autopilot/quota', (_req, res) => {
-    res.json({ youtubeQuota: getYouTubeDailyQuotaStatus(getDb()) });
+  router.get('/autopilot/quota', async (_req, res) => {
+    res.json({ youtubeQuota: await getYouTubeDailyQuotaStatus(getAppDb()) });
   });
 
   router.get('/autopilot/ephemeris-status', (_req, res) => {
@@ -4008,11 +4081,12 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- AUTOMATION SIMULATOR (STRICT DRY RUN) ----------------
-  router.get('/autopilot/simulator/latest', (_req, res) => {
-    const db = getDb();
+  router.get('/autopilot/simulator/latest', async (_req, res) => {
+    const db = getAppDb();
+    const [plan, autoCfg] = await Promise.all([getLatestSimulation(db), getAutopilotConfig(db)]);
     res.json({
-      plan: getLatestSimulation(db),
-      productionRotation: getAutopilotConfig(db).templateRotation,
+      plan,
+      productionRotation: autoCfg.templateRotation,
       poolSummary: getRotationPoolSummary(),
     });
   });
@@ -4044,7 +4118,7 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const plan = await runAutomationSimulation(getDb(), parsed.data);
+      const plan = await runAutomationSimulation(getAppDb(), parsed.data);
       res.json({ plan, poolSummary: getRotationPoolSummary() });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Simulation failed.' });
@@ -4070,14 +4144,14 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const plan = await rerollSimulationItem(getDb(), parsed.data);
+      const plan = await rerollSimulationItem(getAppDb(), parsed.data);
       res.json({ plan });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Re-roll failed.' });
     }
   });
 
-  router.post('/autopilot/simulator/save-rotation', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/autopilot/simulator/save-rotation', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       enabled: z.boolean().optional(),
       pool: z.enum(['all', 'light', 'dark', 'lord']).optional(),
@@ -4090,41 +4164,42 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid rotation configuration.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
+    const currentCfg = await getAutopilotConfig(db);
     const rotation = normalizeTemplateRotationConfig({
-      ...getAutopilotConfig(db).templateRotation,
+      ...currentCfg.templateRotation,
       ...parsed.data,
     });
-    const nextConfig = saveAutopilotConfig(db, { templateRotation: rotation });
-    recordAuditLog(req.user!.id, 'ROTATION_SAVED_TO_PRODUCTION', 'app_settings', 'autopilot', { ...rotation });
+    const nextConfig = await saveAutopilotConfig(db, { templateRotation: rotation });
+    await recordAuditLog(req.user!.id, 'ROTATION_SAVED_TO_PRODUCTION', 'app_settings', 'autopilot', { ...rotation });
     res.json({ ok: true, config: nextConfig, rotation: nextConfig.templateRotation });
   });
 
-  router.post('/autopilot/simulator/dry-run-publish', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/autopilot/simulator/dry-run-publish', requireAdmin, async (_req: AuthedRequest, res) => {
     try {
-      const result = simulateDryRunPublish(getDb());
+      const result = await simulateDryRunPublish(getAppDb());
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Dry-run publish failed.' });
     }
   });
 
-  router.post('/autopilot/simulator/stop', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/autopilot/simulator/stop', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({ jobId: z.string().min(1).max(120).optional() });
     const parsed = schema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid stop request.' });
       return;
     }
-    const result = stopSimulationVideoGeneration(getDb(), parsed.data.jobId);
-    recordAuditLog(req.user!.id, 'SIMULATOR_VIDEO_STOPPED', 'autopilot_simulator', parsed.data.jobId || 'all', {
+    const result = await stopSimulationVideoGeneration(getAppDb(), parsed.data.jobId);
+    await recordAuditLog(req.user!.id, 'SIMULATOR_VIDEO_STOPPED', 'autopilot_simulator', parsed.data.jobId || 'all', {
       cancelledCount: result.cancelledCount,
       killedActiveCount: result.killedActiveCount,
     });
     res.json(result);
   });
 
-  router.post('/autopilot/simulator/render-item', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/autopilot/simulator/render-item', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({ itemId: z.string().min(1).max(80) });
     const parsed = schema.safeParse(req.body || {});
     if (!parsed.success) {
@@ -4132,8 +4207,8 @@ export function createApiRouter(): Router {
       return;
     }
     try {
-      const result = renderSingleSimulationVideo(getDb(), { itemId: parsed.data.itemId });
-      recordAuditLog(req.user!.id, 'SIMULATOR_SINGLE_MP4_QUEUED', 'autopilot_simulator', parsed.data.itemId, {
+      const result = await renderSingleSimulationVideo(getAppDb(), { itemId: parsed.data.itemId });
+      await recordAuditLog(req.user!.id, 'SIMULATOR_SINGLE_MP4_QUEUED', 'autopilot_simulator', parsed.data.itemId, {
         jobId: result.jobId,
       });
       res.status(202).json(result);
@@ -4143,18 +4218,18 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- PHASE 1: AUTOMATION CONSOLE, AUDIT LOGS & 1:1 60-ACCOUNT FLEET SIMULATOR ----------------
-  router.get('/automation/console/health-matrix', (_req, res) => {
-    res.json(getFleetHealthMatrix(getDb()));
+  router.get('/automation/console/health-matrix', async (_req, res) => {
+    res.json(await getFleetHealthMatrix(getAppDb()));
   });
 
-  router.get('/automation/console/quota-projects', (_req, res) => {
-    res.json({ youtubeQuota: getYouTubeDailyQuotaStatus(getDb()) });
+  router.get('/automation/console/quota-projects', async (_req, res) => {
+    res.json({ youtubeQuota: await getYouTubeDailyQuotaStatus(getAppDb()) });
   });
 
-  router.get('/automation/console/attempts', (req, res) => {
-    const db = getDb();
+  router.get('/automation/console/attempts', async (req, res) => {
+    const db = getAppDb();
     const q = req.query;
-    const out = listPublishAttempts(db, {
+    const out = await listPublishAttempts(db, {
       mode: typeof q.mode === 'string' ? q.mode : undefined,
       platform: typeof q.platform === 'string' ? q.platform : undefined,
       accountId: typeof q.accountId === 'string' && q.accountId ? Number(q.accountId) : undefined,
@@ -4167,13 +4242,13 @@ export function createApiRouter(): Router {
     res.json(out);
   });
 
-  router.get('/automation/console/attempts/:id', (req, res) => {
+  router.get('/automation/console/attempts/:id', async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid attempt ID.' });
       return;
     }
-    const detail = getAttemptWithSteps(getDb(), id);
+    const detail = await getAttemptWithSteps(getAppDb(), id);
     if (!detail) {
       res.status(404).json({ error: 'Attempt not found.' });
       return;
@@ -4181,8 +4256,8 @@ export function createApiRouter(): Router {
     res.json(detail);
   });
 
-  router.get('/automation/console/attempts-export', (req, res) => {
-    const db = getDb();
+  router.get('/automation/console/attempts-export', async (req, res) => {
+    const db = getAppDb();
     const q = req.query;
     const format = typeof q.format === 'string' && q.format === 'json' ? 'json' : 'csv';
     const filters = {
@@ -4195,13 +4270,13 @@ export function createApiRouter(): Router {
       limit: 500,
     };
     if (format === 'json') {
-      const data = listPublishAttempts(db, filters);
+      const data = await listPublishAttempts(db, filters);
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="dashamarg-automation-audit.json"');
       res.send(JSON.stringify(data, null, 2));
       return;
     }
-    const csv = exportPublishAttemptsCsv(db, filters);
+    const csv = await exportPublishAttemptsCsv(db, filters);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="dashamarg-automation-audit.csv"');
     res.send(csv);
@@ -4228,15 +4303,15 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/automation/console/prune', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/automation/console/prune', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({ retentionDays: z.number().int().min(7).max(365).default(45) });
     const parsed = schema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid retentionDays value (7-365).' });
       return;
     }
-    const out = pruneOldAuditLogs(getDb(), parsed.data.retentionDays);
-    recordAuditLog(req.user!.id, 'AUDIT_LOGS_PRUNED', 'publish_attempts', 'retention', {
+    const out = await pruneOldAuditLogs(getAppDb(), parsed.data.retentionDays);
+    await recordAuditLog(req.user!.id, 'AUDIT_LOGS_PRUNED', 'publish_attempts', 'retention', {
       retentionDays: parsed.data.retentionDays,
       ...out,
     });
@@ -4244,49 +4319,53 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- PHASE 2: WORKERS, LEASE RECOVERY & DEAD-LETTER QUEUE ----------------
-  router.get('/automation/console/infrastructure', (_req, res) => {
-    res.json(getInfrastructureStatus(getDb()));
+  router.get('/automation/console/infrastructure', async (_req, res) => {
+    res.json(await getInfrastructureStatus(getAppDb()));
   });
 
-  router.get('/automation/console/dlq', (req, res) => {
+  router.get('/automation/console/dlq', async (req, res) => {
     const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 100;
     const limit = Number.isFinite(rawLimit) ? Math.min(250, Math.max(10, Math.floor(rawLimit))) : 100;
-    res.json({ jobs: listDeadLetterJobs(getDb(), limit) });
+    res.json({ jobs: await listDeadLetterJobs(getAppDb(), limit) });
   });
 
-  router.post('/automation/console/dlq/:id/requeue', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/automation/console/dlq/:id/requeue', requireAdmin, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid queue job ID.' });
       return;
     }
-    const ok = requeueDeadLetterJob(getDb(), id);
+    const ok = await requeueDeadLetterJob(getAppDb(), id);
     if (!ok) {
       res.status(404).json({ error: 'Failed job not found in dead-letter queue.' });
       return;
     }
-    recordAuditLog(req.user!.id, 'DLQ_JOB_REQUEUED', 'social_publish_queue', String(id), { queueId: id });
+    await recordAuditLog(req.user!.id, 'DLQ_JOB_REQUEUED', 'social_publish_queue', String(id), { queueId: id });
     res.json({ ok: true, queueId: id });
   });
 
-  router.post('/automation/console/leases/recover', requireAdmin, (req: AuthedRequest, res) => {
-    const recovered = recoverStaleQueueLeases(getDb());
-    recordAuditLog(req.user!.id, 'STALE_LEASES_RECOVERED', 'social_publish_queue', 'leases', { recovered });
+  router.post('/automation/console/leases/recover', requireAdmin, async (req: AuthedRequest, res) => {
+    const recovered = await recoverStaleQueueLeases(getAppDb());
+    await recordAuditLog(req.user!.id, 'STALE_LEASES_RECOVERED', 'social_publish_queue', 'leases', { recovered });
     res.json({ ok: true, recovered });
   });
 
   // ---------------- LOCAL MEDIA RETENTION & AUTO-DELETE ----------------
-  router.get('/automation/console/media-retention', (req, res) => {
-    const db = getDb();
+  router.get('/automation/console/media-retention', async (req, res) => {
+    const db = getAppDb();
     const rawDays = typeof req.query.days === 'string' && req.query.days ? Number(req.query.days) : undefined;
     const overrideDays = rawDays !== undefined && Number.isFinite(rawDays) ? rawDays : undefined;
+    const [retentionCfg, usage] = await Promise.all([
+      getMediaRetentionConfig(db),
+      getMediaStorageUsageSummary(db, overrideDays),
+    ]);
     res.json({
-      config: getMediaRetentionConfig(db),
-      usage: getMediaStorageUsageSummary(db, overrideDays),
+      config: retentionCfg,
+      usage,
     });
   });
 
-  router.put('/automation/console/media-retention', requireAdmin, (req: AuthedRequest, res) => {
+  router.put('/automation/console/media-retention', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       enabled: z.boolean().optional(),
       retentionDays: z.number().int().min(1).max(365).optional(),
@@ -4302,17 +4381,17 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid media retention settings (retentionDays must be 1–365).' });
       return;
     }
-    const db = getDb();
-    const updated = saveMediaRetentionConfig(db, parsed.data);
-    recordAuditLog(req.user!.id, 'MEDIA_RETENTION_UPDATED', 'app_settings', 'mediaRetention', { ...updated });
+    const db = getAppDb();
+    const updated = await saveMediaRetentionConfig(db, parsed.data);
+    await recordAuditLog(req.user!.id, 'MEDIA_RETENTION_UPDATED', 'app_settings', 'mediaRetention', { ...updated });
     res.json({
       ok: true,
       config: updated,
-      usage: getMediaStorageUsageSummary(db, updated.retentionDays),
+      usage: await getMediaStorageUsageSummary(db, updated.retentionDays),
     });
   });
 
-  router.post('/automation/console/media-retention/cleanup', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/automation/console/media-retention/cleanup', requireAdmin, async (req: AuthedRequest, res) => {
     const schema = z.object({
       dryRun: z.boolean().default(false),
       overrideDays: z.number().int().min(1).max(365).optional(),
@@ -4322,25 +4401,29 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid cleanup parameters.' });
       return;
     }
-    const db = getDb();
-    const result = runMediaRetentionCleanup(db, {
+    const db = getAppDb();
+    const result = await runMediaRetentionCleanup(db, {
       dryRun: parsed.data.dryRun,
       overrideDays: parsed.data.overrideDays,
       force: true,
     });
     if (!parsed.data.dryRun) {
-      recordAuditLog(req.user!.id, 'MEDIA_RETENTION_CLEANUP_RUN', 'storage', 'local', { ...result });
+      await recordAuditLog(req.user!.id, 'MEDIA_RETENTION_CLEANUP_RUN', 'storage', 'local', { ...result });
     }
+    const [retentionCfg, usage] = await Promise.all([
+      getMediaRetentionConfig(db),
+      getMediaStorageUsageSummary(db),
+    ]);
     res.json({
       ok: true,
       result,
-      config: getMediaRetentionConfig(db),
-      usage: getMediaStorageUsageSummary(db),
+      config: retentionCfg,
+      usage,
     });
   });
 
-  router.get('/autopilot/simulator/fleet-latest', (_req, res) => {
-    res.json({ summary: getLatestFleetSimulation(getDb()) });
+  router.get('/autopilot/simulator/fleet-latest', async (_req, res) => {
+    res.json({ summary: await getLatestFleetSimulation(getAppDb()) });
   });
 
   router.post('/autopilot/simulator/fleet-run', requireAdmin, async (req: AuthedRequest, res) => {
@@ -4364,11 +4447,11 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid fleet simulation options.' });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const dateIst = parsed.data.dateIst || getNowIstParts().dateIst;
     const realProfiles: EngineAccountProfile[] | undefined =
       parsed.data.fleetMode === 'real_accounts'
-        ? listSocialProfiles(db).map((p) => ({
+        ? (await listSocialProfiles(db)).map((p) => ({
             id: p.id,
             platform: p.platform,
             accountLabel: p.accountLabel,
@@ -4404,14 +4487,15 @@ export function createApiRouter(): Router {
         : undefined;
 
     try {
+      const autoCfg = await getAutopilotConfig(db);
       const summary = await runFleetSimulation(db, {
         dateIst,
         fleetMode: parsed.data.fleetMode,
         realProfiles,
         faults: parsed.data.faults,
-        templateRotation: getAutopilotConfig(db).templateRotation,
+        templateRotation: autoCfg.templateRotation,
       });
-      recordAuditLog(req.user!.id, 'FLEET_SIMULATION_RUN', 'publish_attempts', summary.runId, {
+      await recordAuditLog(req.user!.id, 'FLEET_SIMULATION_RUN', 'publish_attempts', summary.runId, {
         fleetMode: summary.fleetMode,
         totalAttempts: summary.totalAttempts,
         simulatedOk: summary.simulatedOk,
@@ -4438,12 +4522,12 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const db = getDb();
+    const db = getAppDb();
     const d = parsed.data;
-    const loc = getLocationById(db, d.locationId);
+    const loc = await getLocationById(db, d.locationId);
     const istNow = getNowIstParts(new Date());
     const dateIst = d.date || istNow.dateIst;
-    const auto = getAutopilotConfig(db);
+    const auto = await getAutopilotConfig(db);
 
     try {
       const signOrNumber =
@@ -4474,7 +4558,7 @@ export function createApiRouter(): Router {
         themeId: d.themeId as CarouselThemeId,
       });
 
-      const realProfiles = listSocialProfiles(db);
+      const realProfiles = await listSocialProfiles(db);
       const matchingReal = realProfiles.filter(
         (p) =>
           p.languageScope === d.language &&
@@ -4552,9 +4636,10 @@ export function createApiRouter(): Router {
       });
 
       const duplicateFound = Boolean(
-        db
-          .prepare(`SELECT id FROM social_publish_queue WHERE content_hash = ? AND status = 'PUBLISHED' AND dry_run = 0 LIMIT 1`)
-          .get(deck.contentHash)
+        await db.get(
+          `SELECT id FROM social_publish_queue WHERE content_hash = ? AND status = 'PUBLISHED' AND dry_run = 0 LIMIT 1`,
+          deck.contentHash
+        )
       );
 
       const checks = [
@@ -4594,7 +4679,7 @@ export function createApiRouter(): Router {
         },
       ];
 
-      logAutomationEvent(db, {
+      await logAutomationEvent(db, {
         level: 'info',
         category: 'sandbox_test',
         message: `Test preview created: "${deck.title}" (${deck.slideCount} slide${deck.slideCount > 1 ? 's' : ''}) — zero real posts sent.`,
@@ -4630,9 +4715,9 @@ export function createApiRouter(): Router {
     })
     .optional();
 
-  router.get('/test-posting/overview', (_req, res) => {
-    const db = getDb();
-    res.json(getTestPostingOverview(db));
+  router.get('/test-posting/overview', async (_req, res) => {
+    const db = getAppDb();
+    res.json(await getTestPostingOverview(db));
   });
 
   router.post('/test-posting/verify', requireAdmin, async (req: AuthedRequest, res) => {
@@ -4646,9 +4731,9 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid test verification input.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const result = await verifyTestPostingCredentials(db, parsed.data);
-    recordAuditLog(req.user!.id, 'TEST_POSTING_VERIFY', 'social_test', parsed.data.platform, {
+    await recordAuditLog(req.user!.id, 'TEST_POSTING_VERIFY', 'social_test', parsed.data.platform, {
       platform: parsed.data.platform,
       credentialSource: parsed.data.credentialSource,
       ok: result.ok,
@@ -4669,7 +4754,7 @@ export function createApiRouter(): Router {
       return;
     }
     const result = await discoverMetaAccounts(parsed.data);
-    recordAuditLog(req.user!.id, 'TEST_POSTING_META_DISCOVER', 'social_test', 'meta', {
+    await recordAuditLog(req.user!.id, 'TEST_POSTING_META_DISCOVER', 'social_test', 'meta', {
       ok: result.ok,
       pagesFound: result.pages.length,
       igAccountsFound: result.pages.filter((p) => Boolean(p.instagramAccount)).length,
@@ -4773,7 +4858,7 @@ export function createApiRouter(): Router {
           : parsed.data.format === '16:9' || parsed.data.format === 'landscape'
             ? '16:9'
             : '4:5';
-      const generated = await runBrandTestGeneration(getDb(), parsed.data.brandGroupId, {
+      const generated = await runBrandTestGeneration(getAppDb(), parsed.data.brandGroupId, {
         mediaType: parsed.data.mediaType,
         contentType: parsed.data.contentType,
         language: parsed.data.language,
@@ -4824,12 +4909,12 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid test posting request.', details: parsed.error.flatten() });
       return;
     }
-    const db = getDb();
+    const db = getAppDb();
     const result = await runTestPostingFlow(db, {
       ...parsed.data,
       userId: req.user?.id,
     });
-    recordAuditLog(req.user!.id, 'TEST_POSTING_RUN', 'social_test', parsed.data.platform, {
+    await recordAuditLog(req.user!.id, 'TEST_POSTING_RUN', 'social_test', parsed.data.platform, {
       platform: parsed.data.platform,
       mode: parsed.data.mode,
       mediaType: parsed.data.mediaType,
