@@ -7,6 +7,7 @@ import {
   recoverExpiredPgLeases,
 } from '../../db/pg_queue.ts';
 import { processAutopilotQueue } from '../services/autopilot_service';
+import { getDatabaseBackendPreference } from '../services/database_backend_service';
 import { recoverStaleQueueLeases } from '../services/worker_pool_service';
 
 /**
@@ -20,7 +21,19 @@ import { recoverStaleQueueLeases } from '../services/worker_pool_service';
 const role = (process.env.WORKER_ROLE || 'publish').toLowerCase();
 const pollMs = Math.max(5_000, Number(process.env.WORKER_POLL_MS || 20_000));
 const workerId = `${role}_${process.pid}_${Math.random().toString(36).slice(2, 6)}`;
-const usePgQueue = isPostgresConfigured();
+let lastUsePgQueue: boolean | null = null;
+async function shouldUsePgQueue(): Promise<boolean> {
+  const pref = getDatabaseBackendPreference(getDb());
+  const active = pref.mode === 'postgres' && isPostgresConfigured();
+  if (lastUsePgQueue === true && !active) {
+    await closePgPool().catch(() => undefined);
+    console.log(`[worker:${workerId}] switched queue engine to local SQLite`);
+  } else if (lastUsePgQueue === false && active) {
+    console.log(`[worker:${workerId}] switched queue engine to PostgreSQL (SKIP LOCKED)`);
+  }
+  lastUsePgQueue = active;
+  return active;
+}
 
 let shuttingDown = false;
 let publishBusy = false;
@@ -30,7 +43,7 @@ async function runPublishCycle(): Promise<void> {
   if (publishBusy || shuttingDown) return;
   publishBusy = true;
   try {
-    if (usePgQueue) {
+    if (await shouldUsePgQueue()) {
       const recovered = await recoverExpiredPgLeases();
       if (recovered.publishRecovered > 0) {
         console.log(`[worker:${workerId}] recovered ${recovered.publishRecovered} stale Postgres publish lease(s)`);
@@ -68,7 +81,7 @@ async function runRenderCycle(): Promise<void> {
   if (renderBusy || shuttingDown) return;
   renderBusy = true;
   try {
-    if (usePgQueue) {
+    if (await shouldUsePgQueue()) {
       const recovered = await recoverExpiredPgLeases();
       if (recovered.renderRecovered > 0) {
         console.log(`[worker:${workerId}] recovered ${recovered.renderRecovered} stale Postgres render lease(s)`);
@@ -98,7 +111,8 @@ async function runRenderCycle(): Promise<void> {
   }
 }
 
-console.log(`[worker:${workerId}] started (role=${role}, queue=${usePgQueue ? 'postgres_skip_locked' : 'local_sqlite'}, poll=${pollMs}ms)`);
+const initialUsePgQueue = getDatabaseBackendPreference(getDb()).mode === 'postgres' && isPostgresConfigured();
+console.log(`[worker:${workerId}] started (role=${role}, queue=${initialUsePgQueue ? 'postgres_skip_locked' : 'local_sqlite'}, poll=${pollMs}ms)`);
 
 const tick = () => {
   if (role === 'publish' || role === 'all') {
@@ -118,7 +132,7 @@ const shutdown = async () => {
   clearInterval(timer);
   console.log(`[worker:${workerId}] shutting down gracefully`);
   try {
-    if (usePgQueue) {
+    if (lastUsePgQueue) {
       await closePgPool();
     }
   } catch {

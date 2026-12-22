@@ -1,9 +1,109 @@
 import React, { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Database, Image as ImageIcon, KeyRound, LogOut, Save, Trash2, Upload, UserPlus } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  Image as ImageIcon,
+  KeyRound,
+  LogOut,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  UserPlus,
+  XCircle,
+} from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { apiFetch, buildMediaUrl } from '../services/api';
 import { FrameStyleId, FrameStyleMeta } from '../types/studio';
+
+type DatabaseBackendMode = 'sqlite' | 'postgres';
+
+interface DatabaseBackendPreference {
+  mode: DatabaseBackendMode;
+  updatedAt: string | null;
+  updatedBy: string | null;
+  source: 'setting' | 'default';
+}
+
+interface EffectiveDatabaseStatus {
+  selectedMode: DatabaseBackendMode;
+  activeAppDb: 'sqlite';
+  activeAppDbLabel: string;
+  activeQueueDb: DatabaseBackendMode;
+  activeQueueDbLabel: string;
+  summaryLabel: string;
+  fallbackActive: boolean;
+  fallbackReason: string | null;
+}
+
+interface PostgresProbeResult {
+  configured: boolean;
+  ok: boolean;
+  latencyMs: number | null;
+  targetHost: string | null;
+  databaseName: string | null;
+  sslEnabled: boolean;
+  serverVersion: string | null;
+  tableCount: number | null;
+  expectedTableCount: number;
+  missingTables: string[];
+  idempotencyUniqueIndexPresent: boolean | null;
+  schemaReady: boolean;
+  message: string;
+}
+
+interface DiagnosticsReport {
+  checkedAtUtc: string;
+  liveCheckPerformed: boolean;
+  databaseBackend: {
+    preference: DatabaseBackendPreference;
+    effective: EffectiveDatabaseStatus;
+  };
+  databases: {
+    sqlite: {
+      ok: boolean;
+      latencyMs: number;
+      journalMode: string;
+      tableCount: number;
+      idempotencyUniqueIndexPresent: boolean;
+      counts: {
+        users: number;
+        brandGroups: number;
+        socialAccounts: number;
+        socialProfiles: number;
+        publishQueue: number;
+        renderJobs: number;
+      };
+      error?: string;
+    };
+    postgres: PostgresProbeResult;
+  };
+  tokens: Array<{
+    scope: 'tts' | 'social_account' | 'social_profile';
+    id: string;
+    platform: string;
+    label: string;
+    configured: boolean;
+    enabled: boolean;
+    liveChecked: boolean;
+    valid: boolean | null;
+    statusText: string;
+    lastVerifiedAt: string | null;
+    tokenExpiresAt: string | null;
+    pausedReason: string | null;
+  }>;
+  secrets: Array<{
+    key: string;
+    label: string;
+    configured: boolean;
+    requiredForProduction: boolean;
+    note: string;
+  }>;
+}
 
 export const SettingsPage: React.FC = () => {
   const { user } = useAuth();
@@ -41,6 +141,24 @@ export const SettingsPage: React.FC = () => {
         logs: Array<{ id: number; user_email: string | null; action: string; resource_type: string; resource_id: string | null; created_at: string }>;
       }>('/audit-logs'),
   });
+
+  const {
+    data: diagnosticsData,
+    isLoading: diagnosticsLoading,
+    error: diagnosticsQueryError,
+  } = useQuery({
+    queryKey: ['system-diagnostics'],
+    enabled: isAdmin,
+    staleTime: 60_000,
+    queryFn: () => apiFetch<DiagnosticsReport>('/system/diagnostics'),
+  });
+
+  const [liveChecking, setLiveChecking] = useState(false);
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+  const [pendingDbMode, setPendingDbMode] = useState<DatabaseBackendMode | null>(null);
+  const [switchingDb, setSwitchingDb] = useState(false);
+  const [testingPg, setTestingPg] = useState(false);
+  const [dbActionFeedback, setDbActionFeedback] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
 
   const [nodeMode, setNodeMode] = useState<'true' | 'mean'>('true');
   const [autoEnabled, setAutoEnabled] = useState(false);
@@ -237,6 +355,98 @@ export const SettingsPage: React.FC = () => {
     setFeedback(`Verified SQLite WAL backup created: ${res.fileName} (${Math.round(res.sizeBytes / 1024)} KB, integrity=${res.integrityCheck})`);
     queryClient.invalidateQueries({ queryKey: ['system-backups'] });
     queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
+  };
+
+  const handleRunLiveDiagnostics = async () => {
+    setLiveChecking(true);
+    setDiagnosticsError(null);
+    try {
+      const fresh = await apiFetch<DiagnosticsReport>('/system/diagnostics?live=1');
+      queryClient.setQueryData(['system-diagnostics'], fresh);
+    } catch (err) {
+      setDiagnosticsError(err instanceof Error ? err.message : 'Live diagnostics check failed.');
+    } finally {
+      setLiveChecking(false);
+    }
+  };
+
+  const handleTestPostgres = async () => {
+    setTestingPg(true);
+    setDbActionFeedback(null);
+    try {
+      const res = await apiFetch<{ postgres: PostgresProbeResult }>('/system/database/test-postgres', {
+        method: 'POST',
+      });
+      const pg = res.postgres;
+      queryClient.setQueryData<DiagnosticsReport>(['system-diagnostics'], (prev) =>
+        prev ? { ...prev, databases: { ...prev.databases, postgres: pg } } : prev
+      );
+      if (!pg.configured) {
+        setDbActionFeedback({ kind: 'error', message: pg.message });
+      } else if (!pg.ok) {
+        setDbActionFeedback({ kind: 'error', message: `PostgreSQL connection failed: ${pg.message}` });
+      } else if (!pg.schemaReady) {
+        setDbActionFeedback({ kind: 'error', message: pg.message });
+      } else {
+        setDbActionFeedback({
+          kind: 'ok',
+          message: `PostgreSQL verified (${pg.latencyMs ?? 0}ms, ${pg.serverVersion || 'PostgreSQL'}, ${pg.tableCount ?? 0}/${pg.expectedTableCount} tables, UNIQUE index ready).`,
+        });
+      }
+    } catch (err) {
+      setDbActionFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to test PostgreSQL connection.',
+      });
+    } finally {
+      setTestingPg(false);
+    }
+  };
+
+  const handleConfirmSwitchDatabase = async (mode: DatabaseBackendMode) => {
+    setSwitchingDb(true);
+    setDbActionFeedback(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        preference: DatabaseBackendPreference;
+        effective: EffectiveDatabaseStatus;
+        postgres: PostgresProbeResult;
+      }>('/system/database', {
+        method: 'PUT',
+        body: JSON.stringify({ mode }),
+      });
+      setPendingDbMode(null);
+      setDbActionFeedback({
+        kind: 'ok',
+        message:
+          mode === 'postgres'
+            ? `Active database switched to PostgreSQL (VPS) for worker queue. Main app data remains on Local SQLite (WAL).`
+            : `Active database switched to Local SQLite (WAL) for both main app data and worker queue.`,
+      });
+      queryClient.setQueryData<DiagnosticsReport>(['system-diagnostics'], (prev) =>
+        prev
+          ? {
+              ...prev,
+              checkedAtUtc: new Date().toISOString(),
+              databaseBackend: { preference: res.preference, effective: res.effective },
+              databases: { ...prev.databases, postgres: res.postgres },
+            }
+          : prev
+      );
+      queryClient.invalidateQueries({ queryKey: ['system-diagnostics'] });
+      queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
+      queryClient.invalidateQueries({ queryKey: ['console-infra'] });
+    } catch (err) {
+      setPendingDbMode(null);
+      setDbActionFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Database switch rejected.',
+      });
+      queryClient.invalidateQueries({ queryKey: ['system-diagnostics'] });
+    } finally {
+      setSwitchingDb(false);
+    }
   };
 
   return (
@@ -644,6 +854,541 @@ export const SettingsPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Admin Database Engine Selection & Real-Time Diagnostics Panel */}
+      {isAdmin && (
+        <div className="bg-white border border-[#C6A45B]/45 rounded-xl p-5 space-y-5">
+          {/* Active Database Engine Switcher */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Database className="h-4 w-4 text-[#9A7225]" />
+                <div>
+                  <h2 className="text-sm font-semibold text-[#1C1915]">Active Database Engine</h2>
+                  <p className="text-[11px] text-[#6E6557]">
+                    Choose Local SQLite or your VPS PostgreSQL. PostgreSQL is verified live (connection, schema &amp; UNIQUE idempotency index) before switching.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleTestPostgres}
+                disabled={testingPg || switchingDb}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EFE9DC] hover:bg-[#E4DAC4] disabled:opacity-60 border border-[#C6A45B]/40 text-[#1C1915] text-xs font-medium"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 text-[#9A7225] ${testingPg ? 'animate-spin' : ''}`} />
+                <span>{testingPg ? 'Testing VPS...' : 'Test PostgreSQL'}</span>
+              </button>
+            </div>
+
+            {dbActionFeedback && (
+              <div
+                className={`p-3 rounded-lg border text-xs ${
+                  dbActionFeedback.kind === 'ok'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-red-50 border-red-200 text-red-800'
+                }`}
+              >
+                {dbActionFeedback.message}
+              </div>
+            )}
+
+            {diagnosticsData && (
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                  {/* Local SQLite Option */}
+                  {(() => {
+                    const isSelected = diagnosticsData.databaseBackend.preference.mode === 'sqlite';
+                    const sqliteOk = diagnosticsData.databases.sqlite.ok;
+                    return (
+                      <div
+                        className={`p-4 rounded-xl border transition-colors flex flex-col justify-between gap-3 ${
+                          isSelected
+                            ? 'bg-[#FBF8F1] border-[#C6A45B] ring-1 ring-[#C6A45B]/40'
+                            : 'bg-[#F4EFE4]/60 border-[#C6A45B]/30'
+                        }`}
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#1C1915] text-sm">Local SQLite (WAL)</span>
+                            {isSelected ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-semibold">
+                                <CheckCircle2 className="h-3 w-3" />
+                                Selected
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-[#6E6557] font-medium">Available</span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#4A4236] leading-relaxed">
+                            Single-file local storage (<span className="font-mono">storage/dashamarg.db</span>) with WAL concurrency and atomic <span className="font-mono">UNIQUE</span> idempotency lock. Zero external setup required.
+                          </p>
+                          <div className="text-[11px] font-mono text-[#6E6557]">
+                            {sqliteOk
+                              ? `Healthy · ${diagnosticsData.databases.sqlite.tableCount} tables · ${diagnosticsData.databases.sqlite.latencyMs}ms`
+                              : 'SQLite health error — inspect diagnostics below'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isSelected || switchingDb || !sqliteOk}
+                          onClick={() => {
+                            setDbActionFeedback(null);
+                            setPendingDbMode('sqlite');
+                          }}
+                          className={`w-full py-2 px-3 rounded-lg text-xs font-semibold transition-colors ${
+                            isSelected
+                              ? 'bg-emerald-100 text-emerald-900 border border-emerald-200 cursor-default'
+                              : 'bg-[#D99B32] hover:bg-[#C88C28] text-[#1C1915] disabled:opacity-50'
+                          }`}
+                        >
+                          {isSelected ? 'Currently Selected: Local SQLite' : 'Use Local SQLite'}
+                        </button>
+                      </div>
+                    );
+                  })()}
+
+                  {/* PostgreSQL (VPS) Option */}
+                  {(() => {
+                    const pg = diagnosticsData.databases.postgres;
+                    const isSelected = diagnosticsData.databaseBackend.preference.mode === 'postgres';
+                    const isFallback = isSelected && diagnosticsData.databaseBackend.effective.fallbackActive;
+                    const pgReady = pg.configured && pg.ok && pg.schemaReady;
+                    return (
+                      <div
+                        className={`p-4 rounded-xl border transition-colors flex flex-col justify-between gap-3 ${
+                          isSelected
+                            ? isFallback
+                              ? 'bg-amber-50/70 border-amber-400 ring-1 ring-amber-300/60'
+                              : 'bg-[#FBF8F1] border-[#C6A45B] ring-1 ring-[#C6A45B]/40'
+                            : 'bg-[#F4EFE4]/60 border-[#C6A45B]/30'
+                        }`}
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#1C1915] text-sm">PostgreSQL (VPS)</span>
+                            {isSelected && !isFallback ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-semibold">
+                                <CheckCircle2 className="h-3 w-3" />
+                                Selected
+                              </span>
+                            ) : isFallback ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold">
+                                <AlertTriangle className="h-3 w-3" />
+                                Fallback Active
+                              </span>
+                            ) : pgReady ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-medium">
+                                Ready
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#EFE9DC] border border-[#C6A45B]/40 text-[#6E6557] text-[11px] font-medium">
+                                {pg.configured ? 'Needs Attention' : 'Not Configured'}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#4A4236] leading-relaxed">
+                            Runs the background worker queue (<span className="font-mono">FOR UPDATE SKIP LOCKED</span>) on your VPS PostgreSQL. Main app reads/writes stay on Local SQLite until full async refactor.
+                          </p>
+                          <div className="text-[11px] font-mono text-[#6E6557]">
+                            {!pg.configured
+                              ? 'Set DATABASE_URL (or POSTGRES_* / SQL_*) in VPS .env'
+                              : !pg.ok
+                                ? `Unreachable: ${pg.message}`
+                                : !pg.schemaReady
+                                  ? pg.message
+                                  : `Ready · ${pg.targetHost || 'VPS'}/${pg.databaseName || ''} · ${pg.tableCount}/${pg.expectedTableCount} tables · ${pg.latencyMs ?? 0}ms`}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={(isSelected && !isFallback) || switchingDb || !pg.configured}
+                          onClick={() => {
+                            setDbActionFeedback(null);
+                            setPendingDbMode('postgres');
+                          }}
+                          className={`w-full py-2 px-3 rounded-lg text-xs font-semibold transition-colors ${
+                            isSelected && !isFallback
+                              ? 'bg-emerald-100 text-emerald-900 border border-emerald-200 cursor-default'
+                              : !pg.configured
+                                ? 'bg-[#EFE9DC] text-[#6E6557] border border-[#C6A45B]/30 cursor-not-allowed'
+                                : 'bg-[#D99B32] hover:bg-[#C88C28] text-[#1C1915] disabled:opacity-50'
+                          }`}
+                        >
+                          {isSelected && !isFallback
+                            ? 'Currently Selected: PostgreSQL (VPS)'
+                            : !pg.configured
+                              ? 'Configure VPS PostgreSQL First'
+                              : isFallback
+                                ? 'Retry & Re-Verify PostgreSQL (VPS)'
+                                : 'Use PostgreSQL (VPS)'}
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Inline Confirmation Bar (never uses window.confirm) */}
+                {pendingDbMode && (
+                  <div className="p-3.5 rounded-lg bg-[#FBF4E3] border border-[#C6A45B] flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="text-[#1C1915]">
+                      {pendingDbMode === 'postgres' ? (
+                        <span>
+                          Switch worker queue database to <strong>PostgreSQL (VPS)</strong>? We will verify live connectivity, required tables, and the <span className="font-mono">UNIQUE</span> idempotency index before saving.
+                        </span>
+                      ) : (
+                        <span>
+                          Switch worker queue database back to <strong>Local SQLite (WAL)</strong>? Both app data and background queue will use local SQLite immediately.
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={switchingDb}
+                        onClick={() => setPendingDbMode(null)}
+                        className="px-3 py-1.5 rounded-lg bg-white border border-[#C6A45B]/45 text-[#4A4236] hover:text-[#1C1915] font-medium"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={switchingDb}
+                        onClick={() => handleConfirmSwitchDatabase(pendingDbMode)}
+                        className="px-3 py-1.5 rounded-lg bg-[#D99B32] hover:bg-[#C88C28] disabled:opacity-60 text-[#1C1915] font-semibold"
+                      >
+                        {switchingDb ? 'Verifying & Switching...' : 'Confirm Switch'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="border-t border-[#C6A45B]/30 pt-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-[#9A7225]" />
+                <div>
+                  <h2 className="text-sm font-semibold text-[#1C1915]">Real-Time Diagnostics &amp; Connectivity</h2>
+                  <p className="text-[11px] text-[#6E6557]">
+                    Shows which database is actively in use, connectivity health, API token validity, and secret presence without exposing key values.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-3">
+                {diagnosticsData && (
+                  <span className="text-[11px] font-mono text-[#6E6557]">
+                    {diagnosticsData.liveCheckPerformed ? 'Live checked' : 'Snapshot'}:{' '}
+                    {new Date(diagnosticsData.checkedAtUtc).toLocaleTimeString()}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={handleRunLiveDiagnostics}
+                  disabled={liveChecking}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#D99B32] hover:bg-[#C88C28] disabled:opacity-60 text-[#1C1915] font-semibold text-xs"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${liveChecking ? 'animate-spin' : ''}`} />
+                  <span>{liveChecking ? 'Checking...' : 'Run Live Check'}</span>
+                </button>
+              </div>
+            </div>
+
+          {(diagnosticsError || diagnosticsQueryError) && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+              {diagnosticsError || (diagnosticsQueryError instanceof Error ? diagnosticsQueryError.message : 'Unable to load diagnostics.')}
+            </div>
+          )}
+
+          {diagnosticsLoading && !diagnosticsData ? (
+            <div className="text-xs text-[#6E6557] py-4">Running initial database and secret diagnostics...</div>
+          ) : diagnosticsData ? (
+            <div className="space-y-5">
+              {/* Prominent Currently Using Database Banner */}
+              <div
+                className={`p-4 rounded-xl border space-y-3 ${
+                  diagnosticsData.databaseBackend.effective.fallbackActive
+                    ? 'bg-amber-50/80 border-amber-300'
+                    : 'bg-[#F4EFE4] border-[#C6A45B]/50'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {diagnosticsData.databaseBackend.effective.fallbackActive ? (
+                      <AlertTriangle className="h-4 w-4 text-amber-700" />
+                    ) : (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                    )}
+                    <span className="text-xs font-semibold uppercase tracking-wide text-[#4A4236]">
+                      Currently Using:
+                    </span>
+                    <span className="text-sm font-semibold text-[#1C1915]">
+                      {diagnosticsData.databaseBackend.effective.summaryLabel}
+                    </span>
+                  </div>
+                  {diagnosticsData.databaseBackend.preference.updatedAt && (
+                    <span className="text-[10px] font-mono text-[#6E6557]">
+                      Updated {new Date(diagnosticsData.databaseBackend.preference.updatedAt).toLocaleString()}
+                      {diagnosticsData.databaseBackend.preference.updatedBy
+                        ? ` by ${diagnosticsData.databaseBackend.preference.updatedBy}`
+                        : ''}
+                    </span>
+                  )}
+                </div>
+
+                {diagnosticsData.databaseBackend.effective.fallbackReason && (
+                  <div className="text-xs text-amber-900 bg-amber-100/70 border border-amber-200 rounded-lg px-3 py-2">
+                    {diagnosticsData.databaseBackend.effective.fallbackReason}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                  <div className="bg-white/90 rounded-lg border border-[#C6A45B]/30 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-[#6E6557]">Selected Mode</div>
+                    <div className="font-semibold text-[#1C1915] mt-0.5">
+                      {diagnosticsData.databaseBackend.preference.mode === 'postgres'
+                        ? 'PostgreSQL (VPS)'
+                        : 'Local SQLite (WAL)'}
+                    </div>
+                  </div>
+                  <div className="bg-white/90 rounded-lg border border-[#C6A45B]/30 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-[#6E6557]">Worker Queue Engine</div>
+                    <div className="font-semibold text-[#1C1915] mt-0.5">
+                      {diagnosticsData.databaseBackend.effective.activeQueueDbLabel}
+                    </div>
+                  </div>
+                  <div className="bg-white/90 rounded-lg border border-[#C6A45B]/30 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-[#6E6557]">Main App Data (30 tables)</div>
+                    <div className="font-semibold text-[#1C1915] mt-0.5">
+                      {diagnosticsData.databaseBackend.effective.activeAppDbLabel}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Databases Grid */}
+              <div>
+                <h3 className="text-[11px] font-semibold uppercase tracking-wide text-[#6E6557] mb-2">
+                  Database Connectivity
+                </h3>
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                  {/* SQLite Card */}
+                  <div className="p-4 rounded-lg bg-[#F4EFE4] border border-[#C6A45B]/35 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-semibold text-[#1C1915]">
+                        <Database className="h-3.5 w-3.5 text-[#9A7225]" />
+                        <span>SQLite (Primary App DB)</span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
+                          In Use
+                        </span>
+                      </div>
+                      {diagnosticsData.databases.sqlite.ok ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-medium">
+                          <CheckCircle2 className="h-3 w-3" />
+                          Connected ({diagnosticsData.databases.sqlite.latencyMs}ms)
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 text-red-800 text-[11px] font-medium">
+                          <XCircle className="h-3 w-3" />
+                          Error
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#4A4236] font-mono">
+                      <span>Mode: {diagnosticsData.databases.sqlite.journalMode}</span>
+                      <span>Tables: {diagnosticsData.databases.sqlite.tableCount}</span>
+                      <span
+                        className={
+                          diagnosticsData.databases.sqlite.idempotencyUniqueIndexPresent
+                            ? 'text-emerald-800 font-semibold'
+                            : 'text-red-700 font-semibold'
+                        }
+                      >
+                        UNIQUE Idempotency:{' '}
+                        {diagnosticsData.databases.sqlite.idempotencyUniqueIndexPresent ? 'Present' : 'Missing'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 pt-1">
+                      {[
+                        { label: 'Users', val: diagnosticsData.databases.sqlite.counts.users },
+                        { label: 'Brands', val: diagnosticsData.databases.sqlite.counts.brandGroups },
+                        { label: 'Accounts', val: diagnosticsData.databases.sqlite.counts.socialAccounts },
+                        { label: 'Profiles', val: diagnosticsData.databases.sqlite.counts.socialProfiles },
+                        { label: 'Queue', val: diagnosticsData.databases.sqlite.counts.publishQueue },
+                        { label: 'Renders', val: diagnosticsData.databases.sqlite.counts.renderJobs },
+                      ].map((m) => (
+                        <div key={m.label} className="bg-white/80 rounded border border-[#C6A45B]/25 px-2 py-1.5 text-center">
+                          <div className="text-[10px] text-[#6E6557]">{m.label}</div>
+                          <div className="font-mono font-semibold text-[#1C1915]">{m.val}</div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {diagnosticsData.databases.sqlite.error && (
+                      <div className="text-[11px] text-red-700">{diagnosticsData.databases.sqlite.error}</div>
+                    )}
+                  </div>
+
+                  {/* PostgreSQL Card */}
+                  <div className="p-4 rounded-lg bg-[#F4EFE4] border border-[#C6A45B]/35 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-semibold text-[#1C1915]">
+                        <Database className="h-3.5 w-3.5 text-[#9A7225]" />
+                        <span>PostgreSQL (VPS / Worker DB)</span>
+                        {diagnosticsData.databaseBackend.effective.activeQueueDb === 'postgres' && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
+                            In Use (Queue)
+                          </span>
+                        )}
+                      </div>
+                      {!diagnosticsData.databases.postgres.configured ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#EFE9DC] border border-[#C6A45B]/40 text-[#6E6557] text-[11px] font-medium">
+                          Not Configured
+                        </span>
+                      ) : diagnosticsData.databases.postgres.ok ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-medium">
+                          <CheckCircle2 className="h-3 w-3" />
+                          Connected ({diagnosticsData.databases.postgres.latencyMs ?? 0}ms)
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 text-red-800 text-[11px] font-medium">
+                          <XCircle className="h-3 w-3" />
+                          Unreachable
+                        </span>
+                      )}
+                    </div>
+
+                    {diagnosticsData.databases.postgres.configured && (
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#4A4236] font-mono">
+                        <span>Host: {diagnosticsData.databases.postgres.targetHost || '—'}</span>
+                        <span>DB: {diagnosticsData.databases.postgres.databaseName || '—'}</span>
+                        <span>SSL: {diagnosticsData.databases.postgres.sslEnabled ? 'ON' : 'OFF'}</span>
+                        {diagnosticsData.databases.postgres.serverVersion && (
+                          <span>{diagnosticsData.databases.postgres.serverVersion}</span>
+                        )}
+                        {diagnosticsData.databases.postgres.tableCount !== null && (
+                          <span>Tables: {diagnosticsData.databases.postgres.tableCount}</span>
+                        )}
+                        {diagnosticsData.databases.postgres.idempotencyUniqueIndexPresent !== null && (
+                          <span
+                            className={
+                              diagnosticsData.databases.postgres.idempotencyUniqueIndexPresent
+                                ? 'text-emerald-800 font-semibold'
+                                : 'text-red-700 font-semibold'
+                            }
+                          >
+                            UNIQUE Idempotency:{' '}
+                            {diagnosticsData.databases.postgres.idempotencyUniqueIndexPresent ? 'Present' : 'Missing'}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="text-[11px] text-[#4A4236]">{diagnosticsData.databases.postgres.message}</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* API Token Validity */}
+              <div>
+                <h3 className="text-[11px] font-semibold uppercase tracking-wide text-[#6E6557] mb-2">
+                  API Token Validity ({diagnosticsData.tokens.length})
+                </h3>
+                <div className="border border-[#C6A45B]/30 rounded-lg divide-y divide-[#C6A45B]/20 text-xs max-h-64 overflow-y-auto">
+                  {diagnosticsData.tokens.map((tok) => {
+                    const badge = !tok.configured
+                      ? { label: 'Unconfigured', cls: 'bg-[#EFE9DC] text-[#6E6557]', Icon: AlertTriangle }
+                      : tok.pausedReason
+                        ? { label: 'Paused', cls: 'bg-amber-100 text-amber-800', Icon: AlertTriangle }
+                        : tok.valid === true
+                          ? { label: 'Valid', cls: 'bg-emerald-100 text-emerald-800', Icon: CheckCircle2 }
+                          : tok.valid === false
+                            ? { label: 'Invalid', cls: 'bg-red-100 text-red-800', Icon: XCircle }
+                            : { label: 'Pending', cls: 'bg-[#EFE9DC] text-[#4A4236]', Icon: AlertTriangle };
+                    const BadgeIcon = badge.Icon;
+
+                    return (
+                      <div key={tok.id} className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 font-medium text-[#1C1915]">
+                            <span className="uppercase text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#F4EFE4] border border-[#C6A45B]/30 text-[#9A7225]">
+                              {tok.platform}
+                            </span>
+                            <span className="truncate">{tok.label}</span>
+                            {!tok.enabled && (
+                              <span className="text-[10px] text-[#6E6557]">(disabled)</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[#6E6557] mt-0.5">
+                            {tok.pausedReason ? `${tok.pausedReason} · ` : ''}
+                            {tok.statusText}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                          <div className="text-right text-[10px] font-mono text-[#6E6557]">
+                            {tok.lastVerifiedAt && (
+                              <div>Checked: {new Date(tok.lastVerifiedAt).toLocaleString()}</div>
+                            )}
+                            {tok.tokenExpiresAt && (
+                              <div>Expires: {new Date(tok.tokenExpiresAt).toLocaleDateString()}</div>
+                            )}
+                          </div>
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${badge.cls}`}>
+                            <BadgeIcon className="h-3 w-3" />
+                            {badge.label}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Production Secret Health */}
+              <div>
+                <div className="flex items-center gap-1.5 mb-2">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#9A7225]" />
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wide text-[#6E6557]">
+                    Production Environment &amp; Secret Health
+                  </h3>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+                  {diagnosticsData.secrets.map((sec) => {
+                    const cls = sec.configured
+                      ? 'bg-emerald-50/70 border-emerald-200'
+                      : sec.requiredForProduction
+                        ? 'bg-red-50/70 border-red-200'
+                        : 'bg-[#F4EFE4] border-[#C6A45B]/30';
+                    const badgeCls = sec.configured
+                      ? 'text-emerald-800'
+                      : sec.requiredForProduction
+                        ? 'text-red-800'
+                        : 'text-amber-800';
+                    return (
+                      <div key={sec.key} className={`p-3 rounded-lg border space-y-1 ${cls}`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] font-semibold text-[#1C1915] truncate">{sec.key}</span>
+                          <span className={`text-[10px] font-semibold shrink-0 ${badgeCls}`}>
+                            {sec.configured ? 'SET' : sec.requiredForProduction ? 'MISSING' : 'OPTIONAL'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-medium text-[#4A4236]">{sec.label}</div>
+                        <div className="text-[10px] text-[#6E6557] leading-snug">{sec.note}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : null}
+          </div>
+        </div>
+      )}
 
       {/* Admin Database Backups & Audit Trail */}
       {isAdmin && (

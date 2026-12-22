@@ -27,6 +27,15 @@ import {
 } from '../core/security';
 import { getDb } from '../db/database';
 import { createSqliteBackup, listBackups } from '../db/backup';
+import {
+  DatabaseSwitchError,
+  getDatabaseBackendPreference,
+  probePostgresConnection,
+  resolveEffectiveDatabaseStatus,
+  sanitizePgErrorMessage,
+  setDatabaseBackendPreference,
+} from '../services/database_backend_service';
+import { runSystemDiagnostics } from '../services/system_diagnostics_service';
 import { RASHIS } from '../engines/ephemeris_engine';
 import { buildDailyExportZip } from '../engines/export_engine';
 import {
@@ -1465,13 +1474,13 @@ export function createApiRouter(): Router {
           'synthetic_tanpura_bed',
           'manual_upload',
         ])
-        .default('mithi_v2_flash'),
+        .default('edge_neural_swara'),
       voiceAssetId: z.number().int().optional(),
-      voiceSpeed: z.number().min(0.7).max(1.4).default(1.3),
-      voicePitch: z.number().min(-20).max(20).default(7),
+      voiceSpeed: z.number().min(0.7).max(1.4).default(1.15),
+      voicePitch: z.number().min(-20).max(20).default(0),
       voiceTone: z
         .enum(['warm_host', 'calm_spiritual', 'natural', 'energetic_hook', 'authoritative'])
-        .default('calm_spiritual'),
+        .default('energetic_hook'),
       slideDurationSec: z.number().min(2).max(12).default(4),
       burnSubtitles: z.boolean().default(false),
       enableMotionEffects: z.boolean().default(true),
@@ -1638,8 +1647,8 @@ export function createApiRouter(): Router {
         .optional(),
       voiceProvider: z
         .enum(['mithi_v2_flash', 'edge_neural_swara', 'edge_neural_madhur', 'google_tts', 'piper_local', 'espeak_ng'])
-        .default('mithi_v2_flash'),
-      voiceSpeed: z.number().min(0.7).max(1.4).default(1.3),
+        .default('edge_neural_swara'),
+      voiceSpeed: z.number().min(0.7).max(1.4).default(1.15),
       includePanchang: z.boolean().default(true),
       signMode: z.enum(['top3', 'all12', 'triple4', 'none']).default('top3'),
       signSlugs: z.array(z.string()).optional(),
@@ -1761,12 +1770,12 @@ export function createApiRouter(): Router {
     const db = getDb();
     const rawSettings = getAppSetting<Record<string, unknown>>(db, 'voice', {});
     const settings = {
-      provider: 'mithi_v2_flash',
+      provider: 'edge_neural_swara',
       mithiVoiceHi: config.mithiDefaultVoiceHi,
       mithiVoiceEn: config.mithiDefaultVoiceEn,
-      tone: 'calm_spiritual',
+      tone: 'energetic_hook',
       language: 'hi',
-      speed: 1.0,
+      speed: 1.15,
       pitch: 0,
       volume: 1.0,
       pronunciationDictionary: {},
@@ -1791,15 +1800,15 @@ export function createApiRouter(): Router {
       language: z.enum(['hi', 'en']).default('hi'),
       provider: z
         .enum(['mithi_v2_flash', 'edge_neural_swara', 'edge_neural_madhur', 'google_tts', 'piper_local', 'edge_tts', 'espeak_ng'])
-        .default('mithi_v2_flash'),
+        .default('edge_neural_swara'),
       mithiVoice: z
         .enum(['vaidehi', 'charvi', 'ahana', 'malini', 'jahnavi', 'siddhant', 'satvik', 'anirban', 'nakul', 'vasant'])
         .optional(),
-      speed: z.number().min(0.6).max(1.5).default(1.0),
+      speed: z.number().min(0.6).max(1.5).default(1.15),
       pitch: z.number().min(-20).max(20).default(0),
       tone: z
         .enum(['warm_host', 'calm_spiritual', 'natural', 'energetic_hook', 'authoritative'])
-        .default('calm_spiritual'),
+        .default('energetic_hook'),
       volume: z.number().min(0.1).max(1.2).default(1.0),
     });
     const parsed = schema.safeParse(req.body);
@@ -2544,6 +2553,70 @@ export function createApiRouter(): Router {
     res.status(201).json(backup);
   });
 
+  router.get('/system/diagnostics', requireAdmin, async (req, res) => {
+    try {
+      const live = req.query.live === '1' || req.query.live === 'true';
+      const report = await runSystemDiagnostics(getDb(), { live });
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizePgErrorMessage(err),
+      });
+    }
+  });
+
+  router.get('/system/database', requireAdmin, async (_req, res) => {
+    try {
+      const db = getDb();
+      const preference = getDatabaseBackendPreference(db);
+      const postgres = await probePostgresConnection();
+      const effective = resolveEffectiveDatabaseStatus(preference, postgres);
+      res.json({ preference, effective, postgres });
+    } catch (err) {
+      res.status(500).json({ error: sanitizePgErrorMessage(err) });
+    }
+  });
+
+  router.post('/system/database/test-postgres', requireAdmin, async (_req, res) => {
+    try {
+      const postgres = await probePostgresConnection();
+      res.json({ postgres });
+    } catch (err) {
+      res.status(500).json({ error: sanitizePgErrorMessage(err) });
+    }
+  });
+
+  router.put('/system/database', requireAdmin, async (req: AuthedRequest, res) => {
+    const parsed = z.object({ mode: z.enum(['sqlite', 'postgres']) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid database mode. Expected "sqlite" or "postgres".' });
+      return;
+    }
+
+    try {
+      const db = getDb();
+      const result = await setDatabaseBackendPreference(db, parsed.data.mode, req.user!.email);
+      recordAuditLog(req.user!.id, 'DATABASE_BACKEND_CHANGED', 'database', parsed.data.mode, {
+        selectedMode: result.preference.mode,
+        activeQueueDb: result.effective.activeQueueDb,
+        pgHost: result.pgProbe.targetHost,
+        pgDatabase: result.pgProbe.databaseName,
+      });
+      res.json({
+        ok: true,
+        preference: result.preference,
+        effective: result.effective,
+        postgres: result.pgProbe,
+      });
+    } catch (err) {
+      if (err instanceof DatabaseSwitchError) {
+        res.status(err.statusCode).json({ error: err.message, postgres: err.pgProbe });
+        return;
+      }
+      res.status(500).json({ error: sanitizePgErrorMessage(err) });
+    }
+  });
+
   // ---------------- SOCIAL AUTOMATION & ENCRYPTED CREDENTIALS ----------------
   router.get('/social/accounts', (_req, res) => {
     const db = getDb();
@@ -2943,8 +3016,8 @@ export function createApiRouter(): Router {
       language: z.enum(['hi', 'en']).default('hi'),
       voiceProvider: z
         .enum(['mithi_v2_flash', 'edge_neural_swara', 'edge_neural_madhur', 'google_tts', 'piper_local', 'espeak_ng'])
-        .default('mithi_v2_flash'),
-      voiceSpeed: z.number().min(0.7).max(1.4).default(1.0),
+        .default('edge_neural_swara'),
+      voiceSpeed: z.number().min(0.7).max(1.4).default(1.15),
       sampleText: z.string().max(600).optional(),
       videoFormat: z.enum(['vertical', 'landscape', 'square']).default('vertical'),
       themeName: z.string().optional(),

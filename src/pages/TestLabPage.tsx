@@ -117,8 +117,8 @@ const TEST_CATALOG: Array<{
 
 export const TestLabPage: React.FC = () => {
   const [language, setLanguage] = useState<'hi' | 'en'>('hi');
-  const [voiceProvider, setVoiceProvider] = useState('mithi_v2_flash');
-  const [voiceSpeed, setVoiceSpeed] = useState(1.0);
+  const [voiceProvider, setVoiceProvider] = useState('edge_neural_swara');
+  const [voiceSpeed, setVoiceSpeed] = useState(1.15);
   const [videoFormat, setVideoFormat] = useState<'vertical' | 'landscape' | 'square'>('vertical');
   const [themeName, setThemeName] = useState('Royal Saffron');
   const [frameStyle, setFrameStyle] = useState<FrameStyleId>('temple_toran');
@@ -249,8 +249,8 @@ export const TestLabPage: React.FC = () => {
               onChange={(e) => setVoiceProvider(e.target.value)}
               className="w-full px-3 py-2 rounded-lg bg-[#F4EFE4] border border-[#C6A45B]/35 text-[#1C1915]"
             >
-              <option value="mithi_v2_flash">Mithi v2 Flash (Default + Auto Fallback)</option>
-              <option value="edge_neural_swara">Swara Neural (Female)</option>
+              <option value="edge_neural_swara">Swara Neural (Default · Female)</option>
+              <option value="mithi_v2_flash">Mithi v2 Flash (Auto Fallback)</option>
               <option value="edge_neural_madhur">Madhur Neural (Male)</option>
               <option value="google_tts">Google Speech TTS</option>
             </select>

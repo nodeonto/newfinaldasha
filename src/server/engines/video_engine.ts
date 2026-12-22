@@ -277,9 +277,9 @@ export async function validateVideoFile(
 ): Promise<VideoValidationReport> {
   const errors: string[] = [];
   const frameStyle = normalizeFrameStyle(options?.frameStyle);
-  const voiceSpeed = options?.voiceSpeed ?? 1.3;
-  const voicePitch = options?.voicePitch ?? 7;
-  const voiceTone: VoiceToneId = options?.voiceTone ?? 'calm_spiritual';
+  const voiceSpeed = options?.voiceSpeed ?? 1.15;
+  const voicePitch = options?.voicePitch ?? 0;
+  const voiceTone: VoiceToneId = options?.voiceTone ?? 'energetic_hook';
 
   if (!fs.existsSync(filePath)) {
     return {
@@ -562,9 +562,9 @@ export async function renderVideoJob(
   const theme = getVisualTheme(template.name);
   const brandDefaults = getBrandWatermarkConfig(db);
   const frameStyle = normalizeFrameStyle(params.frameStyle ?? template.defaultFrameStyle ?? brandDefaults.frameStyle);
-  const voiceSpeed = Math.max(0.7, Math.min(1.4, params.voiceSpeed ?? 1.3));
-  const voicePitch = Math.max(-20, Math.min(20, Math.round(params.voicePitch ?? 7)));
-  const voiceTone: VoiceToneId = params.voiceTone ?? 'calm_spiritual';
+  const voiceSpeed = Math.max(0.7, Math.min(1.4, params.voiceSpeed ?? 1.15));
+  const voicePitch = Math.max(-20, Math.min(20, Math.round(params.voicePitch ?? 0)));
+  const voiceTone: VoiceToneId = params.voiceTone ?? 'energetic_hook';
 
   let savedPresenterEnabled = true;
   let savedPresenterAssetId: number | null = null;

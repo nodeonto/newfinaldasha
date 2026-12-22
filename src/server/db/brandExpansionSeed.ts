@@ -101,7 +101,7 @@ export function ensureRashifalBrandAndBaseDesigns(db: Database.Database): number
           avoid_same_day_repeats, avoid_prev_day_streak
         ) VALUES (
           'brand_rashifal', 'Rashifal', 'common', '["rashifal"]', 'triple4', 'vertical',
-          'mithi_v2_flash', 1, 1, 1, 1,
+          'edge_neural_swara', 1, 1, 1, 1,
           'Daily 12 Rashi Forecasts & 3-Rashi Reel Broadcasts.', ?, 0, 0,
           'Rashifal', '@rashifal', 'rashifal.com', 'दैनिक सटीक राशिफल · 12 राशियां', 'FOLLOW',
           'Daily Rashifal', '#Rashifal', 'all', 'all', 1, 1
@@ -151,7 +151,7 @@ export function ensurePanchangBrandAndBaseDesigns(db: Database.Database): number
           avoid_same_day_repeats, avoid_prev_day_streak
         ) VALUES (
           'brand_panchang', 'Panchang', 'common', '["panchang"]', 'none', 'vertical',
-          'mithi_v2_flash', 1, 1, 1, 1,
+          'edge_neural_swara', 1, 1, 1, 1,
           'City-Exact Daily Vedic Panchang, Tithi, Nakshatra, and Shubh Muhurat.', ?, 0, 0,
           'Panchang', '@panchang', 'panchang.com', 'दैनिक वैदिक पंचांग · शुभ मुहूर्त', 'FOLLOW',
           'Daily Panchang', '#Panchang', 'all', 'all', 1, 1
@@ -201,7 +201,7 @@ export function ensureNumerologyBrandAndBaseDesigns(db: Database.Database): numb
           avoid_same_day_repeats, avoid_prev_day_streak
         ) VALUES (
           'brand_numerology', 'Numerology', 'common', '["numerology"]', 'none', 'vertical',
-          'mithi_v2_flash', 1, 1, 1, 1,
+          'edge_neural_swara', 1, 1, 1, 1,
           'Vedic Numerology Mulank 1 to 9 Daily Guidance & Planetary Harmonies.', ?, 0, 0,
           'Numerology', '@numerology', 'numerology.com', 'दैनिक अंक ज्योतिष · मूलांक 1-9', 'FOLLOW',
           'Daily Numerology', '#Numerology', 'all', 'all', 1, 1
@@ -251,7 +251,7 @@ export function ensureDoshUpayBrandAndBaseDesigns(db: Database.Database): number
           avoid_same_day_repeats, avoid_prev_day_streak
         ) VALUES (
           'brand_dosh_upay', 'Dosh & Upay', 'common', '["dosh_upay"]', 'none', 'vertical',
-          'mithi_v2_flash', 1, 1, 1, 1,
+          'edge_neural_swara', 1, 1, 1, 1,
           'Strictly Astrology & Numerology Dosh and Vedic Remedies (zero Vastu).', ?, 0, 0,
           'Dosh & Upay', '@doshupay', 'doshupay.com', 'सही समझ · शांत वैदिक समाधान', 'FOLLOW',
           'Daily Dosh & Upay', '#DoshUpay', 'all', 'all', 1, 1
@@ -301,7 +301,7 @@ export function ensureVastuBrandAndBaseDesigns(db: Database.Database): number {
           avoid_same_day_repeats, avoid_prev_day_streak
         ) VALUES (
           'brand_vastu', 'Vastu & Daily Life Rules', 'common', '["vastu"]', 'none', 'vertical',
-          'mithi_v2_flash', 1, 1, 1, 1,
+          'edge_neural_swara', 1, 1, 1, 1,
           'Strictly Vastu Shastra & Daily Life Rules (zero Astrology/Numerology). Rental-friendly zero-demolition fixes prioritized.', ?, 0, 0,
           'Vastu & Rules', '@vasturules', 'vasturules.com', 'संतुलित घर · शांत ऊर्जा', 'FOLLOW',
           'Daily Vastu Rules', '#VastuRules', 'all', 'all', 1, 1
@@ -351,7 +351,7 @@ export function ensurePalmistryBrandAndBaseDesigns(db: Database.Database): numbe
           avoid_same_day_repeats, avoid_prev_day_streak
         ) VALUES (
           'brand_palmistry', 'Palmistry & Hand Secrets', 'common', '["palmistry"]', 'none', 'vertical',
-          'mithi_v2_flash', 1, 1, 1, 1,
+          'edge_neural_swara', 1, 1, 1, 1,
           'Classical Samudrika Shastra Palmistry with single calibrated master palm & deterministic SVG vector overlays.', ?, 0, 0,
           'Hand Secrets', '@handsecrets', 'handsecrets.com', 'हस्तरेखा · स्पष्ट सामुद्रिक ज्ञान', 'FOLLOW',
           'Daily Hand Secrets', '#HandSecrets', 'all', 'all', 1, 1

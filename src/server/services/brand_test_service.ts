@@ -537,7 +537,7 @@ export async function runBrandTestGeneration(
           ? (plan.tripleSigns?.length ? plan.tripleSigns.join('_') : `triple_b${plan.batchIndex}`)
           : plan.signOrNumber;
       renderJobId = `vid_brand${brandGroupId}_${dateStr}_${resolvedSlug}_${crypto.randomBytes(3).toString('hex')}`;
-      const voiceProvider = (brand.voiceProvider || 'mithi_v2_flash') as VoiceProviderId;
+      const voiceProvider = (brand.voiceProvider || 'edge_neural_swara') as VoiceProviderId;
       const resolvedTemplate = resolveVideoTemplate(plan.template.id);
       const inputManifest = {
         date: dateStr,

@@ -158,10 +158,10 @@ export async function runDiagnosticSuite(
         const out = await generateBestAvailableSpokenVoiceover({
           text,
           language: lang,
-          preferredProvider: params.voiceProvider || 'mithi_v2_flash',
+          preferredProvider: params.voiceProvider || 'edge_neural_swara',
           mithiVoiceHi,
           mithiVoiceEn,
-          speed: params.voiceSpeed ?? 1.0,
+          speed: params.voiceSpeed ?? 1.15,
         });
         const info = db
           .prepare(
@@ -274,8 +274,8 @@ export async function runDiagnosticSuite(
           language: lang,
           includeAudio: true,
           includeBgm: true,
-          voiceProvider: params.voiceProvider || 'mithi_v2_flash',
-          voiceSpeed: params.voiceSpeed ?? 1.0,
+          voiceProvider: params.voiceProvider || 'edge_neural_swara',
+          voiceSpeed: params.voiceSpeed ?? 1.15,
           burnSubtitles: true,
           enableMotionEffects: true,
           enableParticles: animPreset.enableParticles,

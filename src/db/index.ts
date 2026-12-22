@@ -12,10 +12,14 @@ export function isPostgresConfigured(): boolean {
 
 function buildPoolConfig(): PoolConfig {
   const max = Math.min(30, Math.max(2, Number(process.env.PG_POOL_MAX || 12)));
+  const sslEnabled = process.env.PG_SSL === 'true' || process.env.PG_SSL === '1';
+  const sslConfig = sslEnabled
+    ? { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false' }
+    : false;
   if (process.env.DATABASE_URL && process.env.DATABASE_URL.startsWith('postgres')) {
     return {
       connectionString: process.env.DATABASE_URL,
-      ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: true } : false,
+      ssl: sslConfig,
       max,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
@@ -27,7 +31,7 @@ function buildPoolConfig(): PoolConfig {
     user: process.env.SQL_USER || process.env.POSTGRES_USER || 'postgres',
     password: process.env.SQL_PASSWORD || process.env.POSTGRES_PASSWORD || '',
     database: process.env.SQL_DB_NAME || process.env.POSTGRES_DB || 'dashamarg',
-    ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: true } : false,
+    ssl: sslConfig,
     max,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,

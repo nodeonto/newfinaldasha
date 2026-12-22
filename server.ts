@@ -1,5 +1,4 @@
-import dotenv from 'dotenv';
-dotenv.config();
+import 'dotenv/config';
 
 import express from 'express';
 import fs from 'fs';
@@ -96,27 +95,21 @@ async function bootstrap() {
     logStructured('info', 'render_queue_recovered', { recoveredQueued });
   }
 
-  // Upload queue recovery: recover any social posts left stuck in UPLOADING during a restart
-  const staleUploadsRetry = db
-    .prepare(
-      `UPDATE social_publish_queue
-       SET status = 'SCHEDULED',
-           next_retry_at = datetime('now'),
-           error_message = 'Recovered stale UPLOADING job after server restart — queued for retry.'
-       WHERE status = 'UPLOADING' AND attempts < 3`
-    )
-    .run();
+  // Upload queue recovery: never auto-retry posts interrupted mid-upload (remote API may already have accepted them)
   const staleUploadsFailed = db
     .prepare(
       `UPDATE social_publish_queue
        SET status = 'FAILED',
-           error_message = 'Marked FAILED after repeated interrupted uploads during server restart.'
-       WHERE status = 'UPLOADING' AND attempts >= 3`
+           error_class = 'DUPLICATE_RISK',
+           locked_by = NULL,
+           locked_until = NULL,
+           error_message = 'Server restarted mid-upload — marked FAILED to prevent duplicate posting. Verify on the platform before retrying.'
+       WHERE status = 'UPLOADING'`
     )
     .run();
-  if (staleUploadsRetry.changes > 0 || staleUploadsFailed.changes > 0) {
+  if (staleUploadsFailed.changes > 0) {
     logStructured('warn', 'social_upload_recovery', {
-      requeued: staleUploadsRetry.changes,
+      requeued: 0,
       markedFailed: staleUploadsFailed.changes,
     });
   }

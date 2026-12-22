@@ -601,7 +601,7 @@ export function startAutomationScheduler(db: Database.Database): void {
         if (alreadyExists.c === 0) {
           if (auto.autoGenerateVideos !== false) {
             const { DEFAULT_VIDEO_DESIGN_PREFERENCES, resolveDefaultTemplateForFormat } = await import('../../shared/videoDesignSystem');
-            const voiceCfg = getAppSetting(db, 'voice', { provider: 'mithi_v2_flash' });
+            const voiceCfg = getAppSetting(db, 'voice', { provider: 'edge_neural_swara' });
             const videoCfg = getAppSetting(db, 'video', { defaultFormat: 'vertical', defaultTheme: 'Vedic Broadcast Reel' });
             const targetFormat = (videoCfg.defaultFormat as 'vertical' | 'landscape' | 'square') || 'vertical';
             const videoDesign = {
@@ -622,7 +622,7 @@ export function startAutomationScheduler(db: Database.Database): void {
                 | 'minimal',
               voiceProvider:
                 (voiceCfg.provider as 'mithi_v2_flash' | 'edge_neural_swara' | 'edge_neural_madhur' | 'google_tts' | 'piper_local' | 'espeak_ng') ||
-                'mithi_v2_flash',
+                'edge_neural_swara',
               includePanchang: true,
               signMode: 'all12',
               autoQueueSocial: Boolean(auto.autoScheduleSocial),

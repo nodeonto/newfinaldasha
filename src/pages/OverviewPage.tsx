@@ -49,13 +49,13 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ selectedDate, select
   const [exporting, setExporting] = useState(false);
   const [batchLaunching, setBatchLaunching] = useState(false);
   const [batchLanguage, setBatchLanguage] = useState<'hi' | 'en'>('hi');
-  const [batchVoice, setBatchVoice] = useState<'mithi_v2_flash' | 'edge_neural_swara' | 'edge_neural_madhur' | 'google_tts'>('mithi_v2_flash');
+  const [batchVoice, setBatchVoice] = useState<'mithi_v2_flash' | 'edge_neural_swara' | 'edge_neural_madhur' | 'google_tts'>('edge_neural_swara');
   const [batchFormat, setBatchFormat] = useState<'vertical' | 'landscape' | 'square'>('vertical');
   const [batchTemplateId, setBatchTemplateId] = useState<VideoTemplateId>(DEFAULT_VIDEO_TEMPLATE_ID);
   const [batchAnimId, setBatchAnimId] = useState<AnimationPresetId>(DEFAULT_ANIMATION_PRESET_ID);
   const [designHydrated, setDesignHydrated] = useState(false);
   const [batchFrameStyle, setBatchFrameStyle] = useState<FrameStyleId>('nakshatra_chakra');
-  const [batchVoiceSpeed, setBatchVoiceSpeed] = useState<number>(1.0);
+  const [batchVoiceSpeed, setBatchVoiceSpeed] = useState<number>(1.15);
   const [batchSignMode, setBatchSignMode] = useState<'top3' | 'all12' | 'triple4' | 'none'>('top3');
   const [autoQueueSocial, setAutoQueueSocial] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -298,8 +298,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ selectedDate, select
               }
               className="w-full px-3 py-2 rounded-lg bg-[#F4EFE4] border border-[#C6A45B]/45 text-[#1C1915]"
             >
-              <option value="mithi_v2_flash">Mithi v2 Flash (Default + Auto Fallback)</option>
-              <option value="edge_neural_swara">Swara Neural (Female)</option>
+              <option value="edge_neural_swara">Swara Neural (Default · Female)</option>
+              <option value="mithi_v2_flash">Mithi v2 Flash (Auto Fallback)</option>
               <option value="edge_neural_madhur">Madhur Neural (Male)</option>
               <option value="google_tts">Google Speech TTS</option>
             </select>

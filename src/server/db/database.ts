@@ -354,6 +354,9 @@ export function initSchema(db: Database.Database): void {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_social_queue_account_pub ON social_publish_queue(account_id, published_at);
     CREATE INDEX IF NOT EXISTS idx_social_queue_approval ON social_publish_queue(approval_status, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_social_queue_idempotency_unique
+      ON social_publish_queue(idempotency_key)
+      WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
   `);
 
   // Phase 1 queue leasing & tracing columns
@@ -892,12 +895,12 @@ export function seedInitialData(db: Database.Database): void {
       showSubscribeCta: true,
     },
     voice: {
-      provider: 'mithi_v2_flash',
+      provider: 'edge_neural_swara',
       mithiVoiceHi: 'vaidehi',
       mithiVoiceEn: 'vaidehi',
-      tone: 'calm_spiritual',
+      tone: 'energetic_hook',
       language: 'hi',
-      speed: 1.0,
+      speed: 1.15,
       pitch: 0,
       volume: 1.0,
       pronunciationDictionary: {

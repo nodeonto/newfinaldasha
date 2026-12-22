@@ -7,12 +7,16 @@ import { config } from '../src/server/config';
 import { closePgPool, getPgPool, isPostgresConfigured } from '../src/db/index.ts';
 
 /**
- * Dependency-ordered list covering ALL 23 tables in Dashamarg's database.
+ * Dependency-ordered list covering ALL 30 tables in Dashamarg's database.
  */
 const TABLES_IN_ORDER = [
   'users',
   'refresh_tokens',
   'locations',
+  'content_categories',
+  'brand_groups',
+  'brand_designs',
+  'category_designs',
   'daily_astronomy',
   'daily_content',
   'content_versions',
@@ -28,6 +32,9 @@ const TABLES_IN_ORDER = [
   'social_publish_queue',
   'image_carousels',
   'knowledge_entries',
+  'dosh_upay_entries',
+  'vastu_rules_entries',
+  'palmistry_entries',
   'automation_runs',
   'automation_logs',
   'youtube_quota_usage',
@@ -38,6 +45,8 @@ const TABLES_IN_ORDER = [
 const SERIAL_TABLES = [
   'users',
   'refresh_tokens',
+  'content_categories',
+  'brand_groups',
   'daily_astronomy',
   'daily_content',
   'content_versions',
@@ -51,6 +60,9 @@ const SERIAL_TABLES = [
   'social_publish_queue',
   'image_carousels',
   'knowledge_entries',
+  'dosh_upay_entries',
+  'vastu_rules_entries',
+  'palmistry_entries',
   'automation_runs',
   'automation_logs',
   'publish_attempts',
@@ -66,6 +78,15 @@ const BOOL_COLS = new Set([
   'dry_run',
   'warmup_enabled',
   'policy_paused',
+  'include_videos',
+  'include_carousels',
+  'include_images',
+  'auto_generate_enabled',
+  'auto_post_enabled',
+  'avoid_same_day_repeats',
+  'avoid_prev_day_streak',
+  'is_light_theme',
+  'is_verified',
 ]);
 
 const JSON_COLS = new Set([
@@ -75,6 +96,7 @@ const JSON_COLS = new Set([
   'article_json',
   'generation_manifest',
   'tags',
+  'tags_json',
   'input_manifest',
   'validation_report',
   'metadata',

@@ -190,7 +190,7 @@ test('3-Rashi slide builder enforces single language per video, builds 5 structu
   }
 });
 
-test('All 1572 templates across vertical, landscape, and square pass layout validation and render valid PNGs for 3-Rashi slides', async () => {
+test('All 1872 templates across vertical, landscape, and square pass layout validation and render valid PNGs for 3-Rashi slides', async () => {
   const { db, cleanup } = createTempTestDb();
   try {
     const built = buildRichSlidesForContent(db, {
@@ -204,7 +204,7 @@ test('All 1572 templates across vertical, landscape, and square pass layout vali
       claimHook: false,
     });
 
-    assert.equal(TEMPLATE_LIST.length, 1572);
+    assert.equal(TEMPLATE_LIST.length, 1872);
     const formats = ['vertical', 'landscape', 'square'] as const;
     const sampleIndices = [0, 1, 4]; // hook_3rashi, rashi_spot, closing_3rashi
 

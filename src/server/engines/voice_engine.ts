@@ -315,7 +315,7 @@ export function findPiperHindiModels(): string[] {
     .map((f) => path.join(modelDir, f));
 }
 
-let mithiHealthCache: { at: number; ok: boolean; loaded: boolean; note: string } | null = null;
+let mithiHealthCache: { at: number; ok: boolean; loaded: boolean; note: string; keyPresent: boolean; baseUrl: string } | null = null;
 
 function isValidHttpUrl(raw: string): boolean {
   try {
@@ -328,6 +328,8 @@ function isValidHttpUrl(raw: string): boolean {
 
 export async function probeMithiHealth(force = false): Promise<{ ok: boolean; loaded: boolean; note: string }> {
   const baseUrl = config.mithiTtsUrl;
+  const apiKey = config.mithiTtsApiKey;
+  const keyPresent = Boolean(apiKey);
   if (!baseUrl) {
     return {
       ok: false,
@@ -342,33 +344,48 @@ export async function probeMithiHealth(force = false): Promise<{ ok: boolean; lo
       note: 'MITHI_TTS_URL is invalid (must start with http:// or https://). Fallback active.',
     };
   }
-  if (!force && mithiHealthCache && Date.now() - mithiHealthCache.at < 10_000) {
+  if (
+    !force &&
+    mithiHealthCache &&
+    mithiHealthCache.keyPresent === keyPresent &&
+    mithiHealthCache.baseUrl === baseUrl &&
+    Date.now() - mithiHealthCache.at < 10_000
+  ) {
     return { ok: mithiHealthCache.ok, loaded: mithiHealthCache.loaded, note: mithiHealthCache.note };
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2500);
   try {
     const headers: Record<string, string> = {};
-    if (config.mithiTtsApiKey) headers.Authorization = `Bearer ${config.mithiTtsApiKey}`;
+    if (apiKey) headers['X-API-Key'] = apiKey;
     const res = await fetch(`${baseUrl}/health`, { headers, signal: controller.signal });
     if (!res.ok) {
       const note = `Mithi TTS service responded HTTP ${res.status}; fallback to Swara/Madhur/Google active.`;
-      mithiHealthCache = { at: Date.now(), ok: false, loaded: false, note };
+      mithiHealthCache = { at: Date.now(), ok: false, loaded: false, note, keyPresent, baseUrl };
       return { ok: false, loaded: false, note };
     }
-    const body = (await res.json().catch(() => ({}))) as { loaded?: boolean; model?: string; modelDirExists?: boolean };
-    const loaded = Boolean(body.loaded);
-    const ok = body.modelDirExists !== false;
+    const body = (await res.json().catch(() => ({}))) as {
+      status?: string;
+      loaded?: boolean;
+      model?: string;
+      modelDirExists?: boolean;
+    };
+    const modelLabel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'Mithi v2 Flash';
+    const statusOk = typeof body.status === 'string' && ['ok', 'healthy', 'ready'].includes(body.status.toLowerCase());
+    const hasLoadedFlag = typeof body.loaded === 'boolean';
+    const ok = body.modelDirExists !== false && (statusOk || hasLoadedFlag || body.modelDirExists === true);
+    const loaded = hasLoadedFlag ? Boolean(body.loaded) : statusOk;
+    const keyHint = keyPresent ? '' : ' Set MITHI_TTS_API_KEY in server secrets to authenticate /tts.';
     const note = ok
       ? loaded
-        ? `Connected to Mithi v2 Flash microservice (model warm in memory).`
-        : `Connected to Mithi v2 Flash microservice (model will load on first request).`
-      : `Mithi microservice reachable but model files missing; fallback active.`;
-    mithiHealthCache = { at: Date.now(), ok, loaded, note };
+        ? `Connected to ${modelLabel} (${baseUrl}).${keyHint}`
+        : `Connected to ${modelLabel} (model will load on first request).${keyHint}`
+      : `Mithi service reachable at ${baseUrl} but reported unavailable; fallback active.`;
+    mithiHealthCache = { at: Date.now(), ok, loaded, note, keyPresent, baseUrl };
     return { ok, loaded, note };
   } catch {
-    const note = 'Mithi TTS microservice unreachable — auto-falling back to Swara/Madhur Neural → Google TTS.';
-    mithiHealthCache = { at: Date.now(), ok: false, loaded: false, note };
+    const note = 'Mithi TTS service unreachable — auto-falling back to Swara/Madhur Neural → Google TTS.';
+    mithiHealthCache = { at: Date.now(), ok: false, loaded: false, note, keyPresent, baseUrl };
     return { ok: false, loaded: false, note };
   } finally {
     clearTimeout(timer);
@@ -1042,6 +1059,29 @@ async function synthesizeGoogleTtsMp3(params: {
   return `google-tts-${params.language}`;
 }
 
+function isWavBuffer(buf: Buffer): boolean {
+  return (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WAVE'
+  );
+}
+
+function detectAudioExtension(buf: Buffer, contentType: string): string {
+  if (isWavBuffer(buf)) return '.wav';
+  const ct = contentType.toLowerCase();
+  if (buf.length >= 3 && buf.subarray(0, 3).toString('ascii') === 'ID3') return '.mp3';
+  if (buf.length >= 2 && buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return '.mp3';
+  if (ct.includes('mpeg') || ct.includes('mp3')) return '.mp3';
+  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'OggS') return '.ogg';
+  if (ct.includes('ogg')) return '.ogg';
+  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'fLaC') return '.flac';
+  if (ct.includes('flac')) return '.flac';
+  if (buf.length >= 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp') return '.m4a';
+  if (ct.includes('mp4') || ct.includes('m4a') || ct.includes('aac')) return '.m4a';
+  return '.audio';
+}
+
 async function synthesizeMithiTtsWav(params: {
   text: string;
   language: 'hi' | 'en';
@@ -1056,14 +1096,16 @@ async function synthesizeMithiTtsWav(params: {
     throw new Error('MITHI_TTS_URL must be a valid http:// or https:// URL.');
   }
 
+  const apiKey = config.mithiTtsApiKey;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.mithiTtsTimeoutMs);
+  let tmpInputPath: string | null = null;
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (config.mithiTtsApiKey) {
-      headers.Authorization = `Bearer ${config.mithiTtsApiKey}`;
+    if (apiKey) {
+      headers['X-API-Key'] = apiKey;
     }
-    const response = await fetch(`${baseUrl}/synthesize`, {
+    const response = await fetch(`${baseUrl}/tts`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -1073,16 +1115,60 @@ async function synthesizeMithiTtsWav(params: {
       }),
       signal: controller.signal,
     });
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(
+        apiKey
+          ? `Mithi TTS API (${response.status} Unauthorized) — MITHI_TTS_API_KEY was rejected by ${baseUrl}.`
+          : `Mithi TTS API (${response.status} Unauthorized) — set MITHI_TTS_API_KEY in your server environment/Secrets.`
+      );
+    }
     if (!response.ok) {
       const errBody = await response.text().catch(() => '');
       throw new Error(`Mithi TTS HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 200)}` : ''}`);
     }
-    const arrayBuf = await response.arrayBuffer();
-    const audioBuf = Buffer.from(arrayBuf);
-    if (audioBuf.length < 256) {
-      throw new Error('Mithi TTS returned an empty WAV payload.');
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    let audioBuf: Buffer;
+    let hintedContentType = contentType;
+
+    if (contentType.includes('application/json')) {
+      const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!payload) {
+        throw new Error('Mithi TTS returned invalid JSON response.');
+      }
+      if (typeof payload.error === 'string' && payload.error.trim()) {
+        throw new Error(`Mithi TTS error: ${payload.error.trim()}`);
+      }
+      const rawB64 = [payload.audio, payload.audio_base64, payload.audioBase64, payload.data].find(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      );
+      if (!rawB64) {
+        throw new Error('Mithi TTS JSON response did not include audio data.');
+      }
+      const dataUrlMatch = /^data:([^;,]+);base64,(.+)$/i.exec(rawB64.trim());
+      if (dataUrlMatch) {
+        hintedContentType = dataUrlMatch[1].toLowerCase();
+        audioBuf = Buffer.from(dataUrlMatch[2], 'base64');
+      } else {
+        audioBuf = Buffer.from(rawB64.trim(), 'base64');
+      }
+    } else {
+      const arrayBuf = await response.arrayBuffer();
+      audioBuf = Buffer.from(arrayBuf);
     }
-    fs.writeFileSync(params.outWavPath, audioBuf);
+
+    if (audioBuf.length < 256) {
+      throw new Error('Mithi TTS returned an empty or truncated audio payload.');
+    }
+
+    if (isWavBuffer(audioBuf)) {
+      fs.writeFileSync(params.outWavPath, audioBuf);
+    } else {
+      const ext = detectAudioExtension(audioBuf, hintedContentType);
+      tmpInputPath = `${params.outWavPath}.mithi_in${ext}`;
+      fs.writeFileSync(tmpInputPath, audioBuf);
+      await execFileAsync('ffmpeg', ['-y', '-i', tmpInputPath, '-ar', '44100', '-ac', '2', params.outWavPath]);
+    }
     return `mithi-v2-flash-${params.voice}-${params.language}`;
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
@@ -1091,6 +1177,9 @@ async function synthesizeMithiTtsWav(params: {
     throw err;
   } finally {
     clearTimeout(timer);
+    if (tmpInputPath && fs.existsSync(tmpInputPath)) {
+      fs.unlinkSync(tmpInputPath);
+    }
   }
 }
 
@@ -1117,9 +1206,9 @@ export async function generateSpokenVoiceover(params: {
   fs.mkdirSync(config.audioDir, { recursive: true });
   fs.mkdirSync(config.temporaryDir, { recursive: true });
 
-  const speed = Math.max(0.6, Math.min(1.6, params.speed ?? 1.3));
-  const pitch = Math.max(-20, Math.min(20, params.pitch ?? 7));
-  const voiceTone: VoiceToneId = params.voiceTone ?? 'calm_spiritual';
+  const speed = Math.max(0.6, Math.min(1.6, params.speed ?? 1.15));
+  const pitch = Math.max(-20, Math.min(20, params.pitch ?? 0));
+  const voiceTone: VoiceToneId = params.voiceTone ?? 'energetic_hook';
   const volume = Math.max(0.1, Math.min(1.2, params.volume ?? 1.0));
   const processedText = applyPronunciationDictionary(params.text, params.dictionary || {});
   const providers = await detectVoiceProviders();
@@ -1367,7 +1456,7 @@ export async function generateBestAvailableSpokenVoiceover(params: {
     mithiVoiceEn: params.mithiVoiceEn,
   });
   const edgeFallback: VoiceProviderId = isMithiVoiceMale(mithiVoice) ? 'edge_neural_madhur' : 'edge_neural_swara';
-  for (const p of ['mithi_v2_flash', edgeFallback, 'edge_neural_swara', 'google_tts'] as VoiceProviderId[]) {
+  for (const p of ['edge_neural_swara', 'mithi_v2_flash', edgeFallback, 'google_tts'] as VoiceProviderId[]) {
     if (!order.includes(p)) order.push(p);
   }
 

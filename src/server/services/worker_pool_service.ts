@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { getMediaRetentionConfig, getMediaStorageUsageSummary } from './media_retention_service';
+import { getDatabaseBackendPreference } from './database_backend_service';
 
 export type WorkerLaneName = 'render' | 'youtube' | 'facebook' | 'instagram' | 'twitter';
 
@@ -165,7 +166,15 @@ export function recoverStaleQueueLeases(db: Database.Database): number {
   const info = db
     .prepare(
       `UPDATE social_publish_queue
-       SET locked_by = NULL, locked_until = NULL, status = CASE WHEN status = 'UPLOADING' THEN 'SCHEDULED' ELSE status END
+       SET locked_by = NULL,
+           locked_until = NULL,
+           status = CASE WHEN status = 'UPLOADING' THEN 'FAILED' ELSE status END,
+           error_class = CASE WHEN status = 'UPLOADING' THEN 'DUPLICATE_RISK' ELSE error_class END,
+           error_message = CASE
+             WHEN status = 'UPLOADING'
+             THEN 'Lease expired mid-upload — marked FAILED to prevent duplicate posting. Verify on the platform before retrying.'
+             ELSE error_message
+           END
        WHERE locked_until IS NOT NULL AND locked_until < ?`
     )
     .run(nowIso);
@@ -206,6 +215,8 @@ export function getInfrastructureStatus(db: Database.Database): InfrastructureSn
       (process.env.POSTGRES_HOST && process.env.POSTGRES_DB) ||
       (process.env.DATABASE_URL && process.env.DATABASE_URL.startsWith('postgres'))
   );
+  const preference = getDatabaseBackendPreference(db);
+  const usingPgQueue = preference.mode === 'postgres' && postgresConfigured;
   const nowIso = new Date().toISOString();
 
   const dlqCount = (
@@ -225,8 +236,8 @@ export function getInfrastructureStatus(db: Database.Database): InfrastructureSn
 
   return {
     workerRole: (process.env.WORKER_ROLE || 'all').toLowerCase(),
-    queueEngine: postgresConfigured ? 'postgres_skip_locked' : 'in_process_lanes',
-    databaseBackend: postgresConfigured ? 'postgres_configured' : 'sqlite_wal',
+    queueEngine: usingPgQueue ? 'postgres_skip_locked' : 'in_process_lanes',
+    databaseBackend: usingPgQueue ? 'postgres_configured' : 'sqlite_wal',
     redisConfigured: false,
     postgresConfigured,
     storage: {

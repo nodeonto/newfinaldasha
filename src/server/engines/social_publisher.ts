@@ -311,6 +311,7 @@ export function validatePublishCompliance(
   db: Database.Database,
   params: {
     platform: SocialPlatform;
+    accountId?: number | null;
     jobId: string;
     mediaPath: string;
     format: string;
@@ -328,15 +329,29 @@ export function validatePublishCompliance(
     return { allowed: false, reason: `Rendered MP4 file missing on disk: ${params.mediaPath}` };
   }
 
-  // Duplicate upload check for same render job + platform
-  const dup = db
-    .prepare(
-      `SELECT id FROM social_publish_queue
-       WHERE platform = ? AND job_id = ? AND status = 'PUBLISHED' LIMIT 1`
-    )
-    .get(params.platform, params.jobId);
+  // Duplicate upload check scoped to the target account when accountId is provided
+  const dup =
+    params.accountId != null
+      ? db
+          .prepare(
+            `SELECT id FROM social_publish_queue
+             WHERE platform = ? AND account_id = ? AND job_id = ? AND status = 'PUBLISHED' LIMIT 1`
+          )
+          .get(params.platform, params.accountId, params.jobId)
+      : db
+          .prepare(
+            `SELECT id FROM social_publish_queue
+             WHERE platform = ? AND job_id = ? AND status = 'PUBLISHED' LIMIT 1`
+          )
+          .get(params.platform, params.jobId);
   if (dup) {
-    return { allowed: false, reason: `Video ${params.jobId} was already published to ${params.platform}.` };
+    return {
+      allowed: false,
+      reason:
+        params.accountId != null
+          ? `Video ${params.jobId} was already published to account #${params.accountId} (${params.platform}).`
+          : `Video ${params.jobId} was already published to ${params.platform}.`,
+    };
   }
 
   // Daily 24h rolling cap check
@@ -521,6 +536,7 @@ export async function publishVideoToPlatform(
   db: Database.Database,
   params: {
     platform: SocialPlatform;
+    accountId?: number | null;
     jobId: string;
     title: string;
     caption: string;
@@ -531,6 +547,7 @@ export async function publishVideoToPlatform(
 ): Promise<{ remotePostId: string; remoteUrl: string }> {
   const compliance = validatePublishCompliance(db, {
     platform: params.platform,
+    accountId: params.accountId,
     jobId: params.jobId,
     mediaPath: params.mediaPath,
     format: params.format,

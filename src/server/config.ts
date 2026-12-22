@@ -80,6 +80,18 @@ function parseTtsMode(): 'local_only' | 'hybrid' | 'cloud_allowed' {
   return 'hybrid';
 }
 
+function readCleanEnv(key: string): string {
+  return (process.env[key] || '').trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+}
+
+export function getMithiTtsUrl(): string {
+  return (readCleanEnv('MITHI_TTS_URL') || 'https://studio.elaruve.com').replace(/\/+$/, '');
+}
+
+export function getMithiTtsApiKey(): string {
+  return readCleanEnv('MITHI_TTS_API_KEY');
+}
+
 export const config: AppConfig = {
   port: Number(process.env.PORT || 3000),
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -114,8 +126,12 @@ export const config: AppConfig = {
   ttsMode: parseTtsMode(),
   autopilotWindowStartIst: process.env.AUTOPILOT_WINDOW_START_IST || '06:00',
   autopilotWindowEndIst: process.env.AUTOPILOT_WINDOW_END_IST || '20:00',
-  mithiTtsUrl: (process.env.MITHI_TTS_URL || '').trim().replace(/\/+$/, ''),
-  mithiTtsApiKey: (process.env.MITHI_TTS_API_KEY || '').trim(),
+  get mithiTtsUrl(): string {
+    return getMithiTtsUrl();
+  },
+  get mithiTtsApiKey(): string {
+    return getMithiTtsApiKey();
+  },
   mithiTtsTimeoutMs: Math.max(3000, Math.min(120000, Number(process.env.MITHI_TTS_TIMEOUT_MS || 25000))),
   mithiDefaultVoiceHi: (process.env.MITHI_DEFAULT_VOICE_HI || 'vaidehi').trim().toLowerCase(),
   mithiDefaultVoiceEn: (process.env.MITHI_DEFAULT_VOICE_EN || 'vaidehi').trim().toLowerCase(),

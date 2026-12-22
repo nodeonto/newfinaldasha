@@ -1380,7 +1380,7 @@ interface QueuedBatchTask {
   voiceProvider: VoiceProviderId;
   voiceSpeed: number;
   voicePitch: number;
-  voiceTone: 'calm_spiritual';
+  voiceTone: 'warm_host' | 'calm_spiritual' | 'natural' | 'energetic_hook' | 'authoritative';
   autoQueueSocial: boolean;
   autoQueueMultiAccount: boolean;
   dryRun?: boolean;
@@ -1620,7 +1620,7 @@ export function recoverQueuedRenderJobs(db: Database.Database): number {
         voiceProvider?: VoiceProviderId;
         voiceSpeed?: number;
         voicePitch?: number;
-        voiceTone?: 'calm_spiritual';
+        voiceTone?: 'warm_host' | 'calm_spiritual' | 'natural' | 'energetic_hook' | 'authoritative';
         templateId?: VideoTemplateId;
         animationPresetId?: AnimationPresetId;
         frameStyle?: FrameStyleId | null;
@@ -1653,10 +1653,10 @@ export function recoverQueuedRenderJobs(db: Database.Database): number {
         itemThemeName: tpl.name,
         itemFrameStyle: m.frameStyle || tpl.defaultFrameStyle,
         animationPresetId: m.animationPresetId || 'cinematic',
-        voiceProvider: m.voiceProvider || 'mithi_v2_flash',
-        voiceSpeed: m.voiceSpeed ?? 1.3,
-        voicePitch: m.voicePitch ?? 7,
-        voiceTone: m.voiceTone || 'calm_spiritual',
+        voiceProvider: m.voiceProvider || 'edge_neural_swara',
+        voiceSpeed: m.voiceSpeed ?? 1.15,
+        voicePitch: m.voicePitch ?? 0,
+        voiceTone: m.voiceTone || 'energetic_hook',
         autoQueueSocial: Boolean(m.autoQueueSocial),
         autoQueueMultiAccount: Boolean(m.autoQueueMultiAccount),
         dryRun: m.dryRun,
@@ -1753,8 +1753,16 @@ export function enqueueSingleVideoRender(
   const resolvedAnim = resolveAnimationPreset(
     params.animationPresetId || savedDesign.currentAnimationId || savedDesign.defaultAnimationId
   );
-  const voiceProvider: VoiceProviderId = params.voiceProvider || 'mithi_v2_flash';
-  const voiceSpeed = params.voiceSpeed ?? 1.3;
+  const voiceCfg = getAppSetting<{
+    provider?: VoiceProviderId;
+    speed?: number;
+    pitch?: number;
+    tone?: 'warm_host' | 'calm_spiritual' | 'natural' | 'energetic_hook' | 'authoritative';
+  }>(db, 'voice', {});
+  const voiceProvider: VoiceProviderId = params.voiceProvider || voiceCfg.provider || 'edge_neural_swara';
+  const voiceSpeed = params.voiceSpeed ?? voiceCfg.speed ?? 1.15;
+  const voicePitch = voiceCfg.pitch ?? 0;
+  const voiceTone = voiceCfg.tone ?? 'energetic_hook';
 
   generateFullDailySuite(db, {
     date: params.date,
@@ -1777,8 +1785,8 @@ export function enqueueSingleVideoRender(
     includeBgm: true,
     voiceProvider,
     voiceSpeed,
-    voicePitch: 7,
-    voiceTone: 'calm_spiritual',
+    voicePitch,
+    voiceTone,
     templateId: resolvedTemplate.id,
     animationPresetId: resolvedAnim.id,
     frameStyle: resolvedTemplate.defaultFrameStyle || null,
@@ -1810,8 +1818,8 @@ export function enqueueSingleVideoRender(
     animationPresetId: resolvedAnim.id,
     voiceProvider,
     voiceSpeed,
-    voicePitch: 7,
-    voiceTone: 'calm_spiritual',
+    voicePitch,
+    voiceTone,
     autoQueueSocial: false,
     autoQueueMultiAccount: false,
     dryRun: params.dryRun ?? true,
@@ -1872,10 +1880,16 @@ export function startDailyVideoBatch(
   );
   const themeName = resolvedTemplate.name;
   const frameStyle = params.frameStyle ?? resolvedTemplate.defaultFrameStyle;
-  const voiceSpeed = params.voiceSpeed ?? 1.3;
-  const voicePitch = 7;
-  const voiceTone = 'calm_spiritual' as const;
-  const voiceProvider: VoiceProviderId = params.voiceProvider || 'mithi_v2_flash';
+  const voiceCfg = getAppSetting<{
+    provider?: VoiceProviderId;
+    speed?: number;
+    pitch?: number;
+    tone?: 'warm_host' | 'calm_spiritual' | 'natural' | 'energetic_hook' | 'authoritative';
+  }>(db, 'voice', {});
+  const voiceSpeed = params.voiceSpeed ?? voiceCfg.speed ?? 1.15;
+  const voicePitch = voiceCfg.pitch ?? 0;
+  const voiceTone = voiceCfg.tone ?? ('energetic_hook' as const);
+  const voiceProvider: VoiceProviderId = params.voiceProvider || voiceCfg.provider || 'edge_neural_swara';
 
   // Ensure today's astronomy, unique scripts & captions exist first
   generateFullDailySuite(db, {
@@ -2076,6 +2090,7 @@ export async function processDueSocialQueue(db: Database.Database, limit = 5): P
     )
     .all(nowIso, limit) as Array<{
     id: number;
+    account_id?: number | null;
     job_id: string;
     platform: SocialPlatform;
     title: string;
@@ -2093,6 +2108,7 @@ export async function processDueSocialQueue(db: Database.Database, limit = 5): P
   for (const row of dueRows) {
     const check = validatePublishCompliance(db, {
       platform: row.platform,
+      accountId: row.account_id ?? null,
       jobId: row.job_id,
       mediaPath: row.media_path,
       format: row.format,

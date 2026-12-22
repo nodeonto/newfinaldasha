@@ -2147,35 +2147,44 @@ export function queueDeckToMatchingAccounts(
     });
 
     const files = JSON.parse(deck.file_paths_json || '[]') as string[];
-    db.prepare(
-      `INSERT INTO social_publish_queue (
-         job_id, account_id, brand_group_id, category_id, platform, content_type, zodiac_or_number, title, caption, hashtags,
-         media_path, media_type, media_paths_json, format, language_scope, content_hash,
-         approval_status, dry_run, scheduled_date_ist, scheduled_for_utc, idempotency_key, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`
-    ).run(
-      deck.deck_key,
-      acc.id,
-      effectiveGroupId ?? acc.brandGroupId ?? null,
-      deck.category_id ?? null,
-      acc.platform,
-      deck.content_type,
-      deck.sign_or_number,
-      copy.title,
-      copy.caption,
-      copy.hashtags,
-      files[0] || '',
-      deck.media_type,
-      deck.file_paths_json,
-      deck.format,
-      deck.language,
-      copy.contentHash,
-      approval,
-      dryRunFlag,
-      dateIst,
-      slot.utcIso,
-      idempotencyKey
-    );
+    try {
+      db.prepare(
+        `INSERT INTO social_publish_queue (
+           job_id, account_id, brand_group_id, category_id, platform, content_type, zodiac_or_number, title, caption, hashtags,
+           media_path, media_type, media_paths_json, format, language_scope, content_hash,
+           approval_status, dry_run, scheduled_date_ist, scheduled_for_utc, idempotency_key, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`
+      ).run(
+        deck.deck_key,
+        acc.id,
+        effectiveGroupId ?? acc.brandGroupId ?? null,
+        deck.category_id ?? null,
+        acc.platform,
+        deck.content_type,
+        deck.sign_or_number,
+        copy.title,
+        copy.caption,
+        copy.hashtags,
+        files[0] || '',
+        deck.media_type,
+        deck.file_paths_json,
+        deck.format,
+        deck.language,
+        copy.contentHash,
+        approval,
+        dryRunFlag,
+        dateIst,
+        slot.utcIso,
+        idempotencyKey
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('UNIQUE constraint failed') || (err as { code?: string })?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        skippedReasons.push(`${acc.accountLabel}: duplicate content already queued or published.`);
+        continue;
+      }
+      throw err;
+    }
     scheduledCount++;
     logAutomationEvent(db, {
       level: 'info',
@@ -2302,34 +2311,43 @@ export function queueVideoToMatchingAccounts(
       seedKey: idempotencyKey,
     });
 
-    db.prepare(
-      `INSERT INTO social_publish_queue (
-         job_id, account_id, brand_group_id, category_id, platform, content_type, zodiac_or_number, title, caption, hashtags,
-         media_path, media_type, media_paths_json, format, language_scope, content_hash,
-         approval_status, dry_run, scheduled_date_ist, scheduled_for_utc, idempotency_key, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'video', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`
-    ).run(
-      params.jobId,
-      acc.id,
-      params.brandGroupId ?? acc.brandGroupId ?? null,
-      params.categoryId ?? null,
-      acc.platform,
-      params.contentType,
-      params.signOrNumber,
-      copy.title,
-      copy.caption,
-      copy.hashtags,
-      params.mediaPath,
-      JSON.stringify([params.mediaPath]),
-      params.format,
-      params.language,
-      copy.contentHash,
-      approval,
-      dryRunFlag,
-      dateIst,
-      slot.utcIso,
-      idempotencyKey
-    );
+    try {
+      db.prepare(
+        `INSERT INTO social_publish_queue (
+           job_id, account_id, brand_group_id, category_id, platform, content_type, zodiac_or_number, title, caption, hashtags,
+           media_path, media_type, media_paths_json, format, language_scope, content_hash,
+           approval_status, dry_run, scheduled_date_ist, scheduled_for_utc, idempotency_key, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'video', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED')`
+      ).run(
+        params.jobId,
+        acc.id,
+        params.brandGroupId ?? acc.brandGroupId ?? null,
+        params.categoryId ?? null,
+        acc.platform,
+        params.contentType,
+        params.signOrNumber,
+        copy.title,
+        copy.caption,
+        copy.hashtags,
+        params.mediaPath,
+        JSON.stringify([params.mediaPath]),
+        params.format,
+        params.language,
+        copy.contentHash,
+        approval,
+        dryRunFlag,
+        dateIst,
+        slot.utcIso,
+        idempotencyKey
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('UNIQUE constraint failed') || (err as { code?: string })?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        skippedReasons.push(`${acc.accountLabel}: duplicate video already queued or published.`);
+        continue;
+      }
+      throw err;
+    }
     scheduledCount++;
     logAutomationEvent(db, {
       level: 'info',
@@ -2915,7 +2933,7 @@ export async function runDailyAutopilotGeneration(
                     | 'edge_neural_madhur'
                     | 'google_tts'
                     | 'piper_local'
-                    | 'espeak_ng') || 'mithi_v2_flash',
+                    | 'espeak_ng') || 'edge_neural_swara',
                 includePanchang: effectiveTypes.includes('panchang'),
                 includeNumerology: effectiveTypes.includes('numerology'),
                 includeDoshUpay: effectiveTypes.includes('dosh_upay'),
@@ -3004,7 +3022,7 @@ export async function runDailyAutopilotGeneration(
                   | 'edge_neural_madhur'
                   | 'google_tts'
                   | 'piper_local'
-                  | 'espeak_ng') || 'mithi_v2_flash',
+                  | 'espeak_ng') || 'edge_neural_swara',
               includePanchang: auto.enabledContentTypes.includes('panchang'),
               includeNumerology: auto.enabledContentTypes.includes('numerology'),
               signMode: auto.enabledContentTypes.includes('rashifal') ? auto.signMode : 'none',

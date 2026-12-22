@@ -89,10 +89,10 @@ test('Video Design catalog exposes only Vedic Broadcast Reel and preserves audio
     defaults: typeof DEFAULT_VIDEO_DESIGN_PREFERENCES;
   };
 
-  assert.equal(catalog.templates.length, 1572);
+  assert.equal(catalog.templates.length, 1872);
   assert.equal(catalog.templates[0].id, 'vedic_broadcast_reel');
-  assert.equal(catalog.templates.filter((t) => t.colors.isLightTheme).length, 786);
-  assert.equal(catalog.templates.filter((t) => !t.colors.isLightTheme).length, 786);
+  assert.equal(catalog.templates.filter((t) => t.colors.isLightTheme).length, 936);
+  assert.equal(catalog.templates.filter((t) => !t.colors.isLightTheme).length, 936);
   assert.equal(catalog.animations.length, 4);
   assert.equal(catalog.preferences.defaultTemplateId, 'vedic_broadcast_reel');
   assert.equal(catalog.preferences.defaultVerticalTemplateId, 'vedic_broadcast_reel');

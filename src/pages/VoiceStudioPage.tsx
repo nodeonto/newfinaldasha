@@ -49,16 +49,16 @@ export const VoiceStudioPage: React.FC = () => {
   const queryClient = useQueryClient();
   const [sampleText, setSampleText] = useState('दशमार्ग वैदिक पंचांग और दैनिक राशिफल स्टूडियो में आपका स्वागत है।');
   const [language, setLanguage] = useState<'hi' | 'en'>('hi');
-  const [provider, setProvider] = useState('mithi_v2_flash');
-  const [defaultProvider, setDefaultProvider] = useState('mithi_v2_flash');
+  const [provider, setProvider] = useState('edge_neural_swara');
+  const [defaultProvider, setDefaultProvider] = useState('edge_neural_swara');
   const [mithiVoiceHi, setMithiVoiceHi] = useState('vaidehi');
   const [mithiVoiceEn, setMithiVoiceEn] = useState('vaidehi');
   const [testMithiVoice, setTestMithiVoice] = useState('vaidehi');
   const [savingDefaults, setSavingDefaults] = useState(false);
   const [defaultsFeedback, setDefaultsFeedback] = useState<string | null>(null);
-  const [speed, setSpeed] = useState(1.0);
+  const [speed, setSpeed] = useState(1.15);
   const [pitch, setPitch] = useState(0);
-  const [tone, setTone] = useState('calm_spiritual');
+  const [tone, setTone] = useState('energetic_hook');
   const [volume, setVolume] = useState(1.0);
   const [bgmDuration, setBgmDuration] = useState(15);
   const [generating, setGenerating] = useState(false);
@@ -98,9 +98,17 @@ export const VoiceStudioPage: React.FC = () => {
   useEffect(() => {
     const s = profilesData?.settings;
     if (!s) return;
-    if (s.provider) setDefaultProvider(s.provider);
+    if (s.provider) {
+      setDefaultProvider(s.provider);
+      setProvider(s.provider);
+    }
     if (s.mithiVoiceHi) setMithiVoiceHi(s.mithiVoiceHi);
     if (s.mithiVoiceEn) setMithiVoiceEn(s.mithiVoiceEn);
+    if (s.tone) setTone(s.tone);
+    if (s.language === 'hi' || s.language === 'en') setLanguage(s.language);
+    if (typeof s.speed === 'number') setSpeed(s.speed);
+    if (typeof s.pitch === 'number') setPitch(s.pitch);
+    if (typeof s.volume === 'number') setVolume(s.volume);
   }, [profilesData?.settings]);
 
   useEffect(() => {
@@ -293,8 +301,8 @@ export const VoiceStudioPage: React.FC = () => {
               onChange={(e) => setDefaultProvider(e.target.value)}
               className="w-full px-3 py-2 rounded-lg bg-[#F4EFE4] border border-[#C6A45B]/45 text-[#1C1915]"
             >
-              <option value="mithi_v2_flash">Mithi v2 Flash (Default + Auto Fallback)</option>
-              <option value="edge_neural_swara">Swara / Neerja Neural (Female)</option>
+              <option value="edge_neural_swara">Swara / Neerja Neural (Default · Female)</option>
+              <option value="mithi_v2_flash">Mithi v2 Flash (Auto Fallback)</option>
               <option value="edge_neural_madhur">Madhur / Prabhat Neural (Male)</option>
               <option value="google_tts">Google Speech TTS</option>
               <option value="piper_local">Piper Local ONNX (Offline)</option>

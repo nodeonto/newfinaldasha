@@ -84,10 +84,10 @@ export const VideoStudioPage: React.FC<VideoStudioPageProps> = ({ selectedDate, 
   const [themeName, setThemeName] = useState('Ganesh Midnight Navy Gold');
   const [frameStyle, setFrameStyle] = useState<FrameStyleId>('nakshatra_chakra');
   const [includeAudio, setIncludeAudio] = useState(true);
-  const [voiceProvider, setVoiceProvider] = useState<string>('mithi_v2_flash');
-  const [voiceSpeed, setVoiceSpeed] = useState<number>(1.3);
-  const [voicePitch, setVoicePitch] = useState<number>(7);
-  const [voiceTone, setVoiceTone] = useState<string>('calm_spiritual');
+  const [voiceProvider, setVoiceProvider] = useState<string>('edge_neural_swara');
+  const [voiceSpeed, setVoiceSpeed] = useState<number>(1.15);
+  const [voicePitch, setVoicePitch] = useState<number>(0);
+  const [voiceTone, setVoiceTone] = useState<string>('energetic_hook');
   const [voiceAssetId, setVoiceAssetId] = useState<string>('');
   const [slideDurationSec, setSlideDurationSec] = useState(4);
 
@@ -766,8 +766,8 @@ export const VideoStudioPage: React.FC<VideoStudioPageProps> = ({ selectedDate, 
               }}
               className="w-full px-3 py-2 rounded-lg bg-[#F4EFE4] border border-[#C6A45B]/35 text-xs text-[#1C1915]"
             >
-              <option value="mithi_v2_flash">Mithi v2 Flash (Default · Auto Fallback to Swara/Madhur)</option>
-              <option value="edge_neural_swara">Swara Neural (Natural Female Hindi/English + BGM)</option>
+              <option value="edge_neural_swara">Swara Neural (Default · Natural Female Hindi/English + BGM)</option>
+              <option value="mithi_v2_flash">Mithi v2 Flash (Auto Fallback to Swara/Madhur)</option>
               <option value="edge_neural_madhur">Madhur Neural (Deep Male Hindi/English + BGM)</option>
               <option value="google_tts">Google Speech TTS (+ Ducked BGM)</option>
               <option value="synthetic_tanpura_bed">432Hz Tanpura Ambient Only (No Narration)</option>
